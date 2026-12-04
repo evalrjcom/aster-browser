@@ -69,7 +69,7 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
                 }
             }
             if kind == "checkbox" || kind == "radio" {
-                if value.is_empty() { value = "on".into(); }
+                value = el.value().attr("value").unwrap_or("on").to_owned();
             }
             controls.push(Control {
                 name: attr(&el, "name"),
@@ -100,7 +100,7 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
 pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
     let mut url = Url::parse(&form.action).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") { return Err("Only HTTP(S) form actions are allowed".into()); }
-    if form.controls.iter().any(|c| c.kind == "file") {
+    if form.controls.iter().any(|c| c.kind == "file" && !c.disabled && !c.name.is_empty()) {
         return Err("File upload requires a file picker and is not implemented yet".into());
     }
     let fields = pairs(form, submit_index);
@@ -120,6 +120,8 @@ pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, Strin
             client.post(url).form(&fields).send()
         }
     } else {
+        // GET form data replaces the action query.
+        url.set_query(None);
         url.query_pairs_mut().extend_pairs(fields.iter().map(|(k,v)| (k.as_str(),v.as_str())));
         client.get(url).send()
     }.map_err(|e| e.to_string())?;
