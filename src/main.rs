@@ -63,12 +63,29 @@ fn unwrap_search_redirect(input: &str) -> String {
     }
     current
 }
+// Prefer the text-only search endpoint without relying on a response banner.
+fn normalize_duckduckgo(mut url: Url) -> Url {
+    if matches!(url.host_str(), Some("duckduckgo.com" | "www.duckduckgo.com"))
+        && matches!(url.path(), "/" | "/html/")
+        && matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty() && url.password().is_none()
+    {
+        if url.set_scheme("https").is_ok()
+            && url.set_host(Some("lite.duckduckgo.com")).is_ok()
+        {
+            let _ = url.set_port(None);
+            url.set_path("/lite/");
+        }
+    }
+    url
+}
+
 fn fetch_page(input: String) -> Page { fetch_page_inner(unwrap_search_redirect(&resolve_address(&input)), 0) }
 
 fn fetch_page_inner(input: String, redirect_depth: u8) -> Page {
     let url = unwrap_search_redirect(&resolve_address(&input));
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new() };
-    let parsed = match Url::parse(&url) { Ok(u) => u, Err(e) => return error(e.to_string()) };
+    let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !matches!(parsed.scheme(), "http" | "https") { return error("Only HTTP and HTTPS are supported".into()); }
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(25))
@@ -519,6 +536,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn duckduckgo_homepage_normalization() {
+        let url = Url::parse("https://www.duckduckgo.com/?q=rust+fltk&kl=us-en").unwrap();
+        assert_eq!(normalize_duckduckgo(url).as_str(),
+            "https://lite.duckduckgo.com/lite/?q=rust+fltk&kl=us-en");
+        for original in ["https://duckduckgo.com/about", "https://example.org/", "https://duckduckgo.com/l/?uddg=x"] {
+            assert_eq!(normalize_duckduckgo(Url::parse(original).unwrap()).as_str(), original);
+        }
+    }
     #[test] fn ddg_redirect() {
         assert_eq!(unwrap_search_redirect("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.python.org%2F&rut=abc"), "https://www.python.org/");
     }
