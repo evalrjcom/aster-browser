@@ -1,7 +1,7 @@
 mod forms;
 use fltk::{
-    app, browser::HoldBrowser, button::Button, enums::{Align, CallbackTrigger, Color, Font},
-    frame::Frame, group::Flex, input::Input, prelude::*, text::{TextBuffer, TextDisplay},
+    app, browser::HoldBrowser, button::{Button, CheckButton}, menu::Choice, enums::{Align, CallbackTrigger, Color, Font},
+    frame::Frame, group::{Flex, Scroll}, input::{Input, SecretInput, MultilineInput}, prelude::*, text::{TextBuffer, TextDisplay},
     window::Window,
 };
 use std::{io::Read, cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread, time::Duration};
@@ -199,6 +199,142 @@ fn plain_text(html: &str) -> String {
     out.trim().to_string()
 }
 
+// Render editable controls in the document area, not in a toolbar dialog.
+// Widget callbacks update a per-form model; network work stays off the GUI thread.
+fn render_forms(
+    panel: &mut Scroll,
+    forms: Vec<forms::Form>,
+    submit: Rc<dyn Fn(forms::Form, Option<usize>)>,
+) -> i32 {
+    panel.clear();
+    if forms.is_empty() {
+        panel.hide();
+        return 0;
+    }
+    panel.show();
+    panel.begin();
+    let x = panel.x() + 12;
+    let width = (panel.w() - 36).max(120);
+    let label_width = (width / 3).min(180);
+    let mut y = panel.y() + 8;
+    for form in forms {
+        let model = Rc::new(RefCell::new(form));
+        let controls = model.borrow().controls.clone();
+        let has_submit = controls.iter().any(|c| c.kind == "submit" && !c.disabled);
+        let mut radios: Vec<(String, CheckButton)> = Vec::new();
+        for (index, control) in controls.iter().enumerate() {
+            if control.kind == "hidden" { continue; }
+            let label = if control.label.is_empty() { control.kind.as_str() } else { &control.label };
+            if control.kind == "submit" {
+                let caption = if control.value.is_empty() { "Submit" } else { &control.value };
+                let mut button = Button::new(x + label_width, y, 130.min(width - label_width), 28, None);
+                button.set_label(caption);
+                if control.disabled { button.deactivate(); }
+                let state = model.clone();
+                let send = submit.clone();
+                button.set_callback(move |_| send(state.borrow().clone(), Some(index)));
+                y += 34;
+                continue;
+            }
+            let mut frame = Frame::new(x, y, label_width - 6, 28, None);
+            frame.set_label(label);
+            frame.set_align(Align::Left | Align::Inside | Align::Clip);
+            let wx = x + label_width;
+            let ww = width - label_width;
+            let state = model.clone();
+            match control.kind.as_str() {
+                "checkbox" | "radio" => {
+                    let mut widget = CheckButton::new(wx, y, ww, 28, None);
+                    widget.set_value(control.checked);
+                    if control.disabled { widget.deactivate(); }
+                    if control.kind == "radio" {
+                        radios.push((control.name.clone(), widget.clone()));
+                    } else {
+                        widget.set_callback(move |w| state.borrow_mut().controls[index].checked = w.value());
+                    }
+                }
+                "select" => {
+                    let mut widget = Choice::new(wx, y, ww, 28, None);
+                    for (_, label) in &control.options {
+                        // add_choice interprets separators, so escape menu metacharacters.
+                        widget.add_choice(&label.replace('\\', "\\\\").replace('|', "\\|").replace('/', "\\/").replace('&', "&&"));
+                    }
+                    if let Some(i) = control.options.iter().position(|(value, _)| value == &control.value) {
+                        widget.set_value(i as i32);
+                    }
+                    if control.disabled { widget.deactivate(); }
+                    widget.set_callback(move |w| {
+                        let mut form = state.borrow_mut();
+                        let c = &mut form.controls[index];
+                        if let Some((value, _)) = c.options.get(w.value().max(0) as usize) {
+                            c.value = value.clone();
+                        }
+                    });
+                }
+                "password" => {
+                    let mut widget = SecretInput::new(wx, y, ww, 28, None);
+                    widget.set_value(&control.value);
+                    widget.set_trigger(CallbackTrigger::Changed);
+                    if control.disabled { widget.deactivate(); }
+                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
+                }
+                "textarea" => {
+                    let mut widget = MultilineInput::new(wx, y, ww, 64, None);
+                    widget.set_value(&control.value);
+                    widget.set_trigger(CallbackTrigger::Changed);
+                    if control.disabled { widget.deactivate(); }
+                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
+                    y += 36;
+                }
+                "file" => {
+                    let mut unavailable = Frame::new(wx, y, ww, 28, None);
+                    unavailable.set_label("File upload not supported");
+                }
+                _ => {
+                    let mut widget = Input::new(wx, y, ww, 28, None);
+                    widget.set_value(&control.value);
+                    widget.set_trigger(CallbackTrigger::Changed);
+                    if control.disabled { widget.deactivate(); }
+                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
+                }
+            }
+            y += 34;
+        }
+        // Keep radio state synchronized across all widgets in the same named group.
+        let radio_indices: Vec<_> = controls.iter().enumerate()
+            .filter(|(_, c)| c.kind == "radio").map(|(i, _)| i).collect();
+        for (position, (_, widget)) in radios.iter().enumerate() {
+            let mut widget = widget.clone();
+            let peers = radios.clone();
+            let indices = radio_indices.clone();
+            let state = model.clone();
+            widget.set_callback(move |w| {
+                let index = indices[position];
+                let mut form = state.borrow_mut();
+                let name = form.controls[index].name.clone();
+                for (p, (group, peer)) in peers.iter().enumerate() {
+                    if p == position || (!name.is_empty() && group == &name) {
+                        let checked = p == position;
+                        form.controls[indices[p]].checked = checked;
+                        let mut peer = peer.clone();
+                        peer.set_value(checked);
+                    }
+                }
+                w.set_value(true);
+            });
+        }
+        if !has_submit {
+            let mut button = Button::new(x + label_width, y, 130.min(width - label_width), 28, "Submit");
+            let send = submit.clone();
+            button.set_callback(move |_| send(model.borrow().clone(), None));
+            y += 34;
+        }
+        y += 8;
+    }
+    panel.end();
+    (y - panel.y() + 8).min(240)
+}
+
 fn main() {
     let app = app::App::default();
     let mut win = Window::default().with_size(1050, 740).with_label("Aster Browser");
@@ -214,6 +350,10 @@ fn main() {
     toolbar.fixed(&go, 65);
     toolbar.end();
     column.fixed(&toolbar, 38);
+    let mut form_panel = Scroll::default();
+    form_panel.end();
+    form_panel.hide();
+    column.fixed(&form_panel, 0);
     let mut links_view = HoldBrowser::default();
     links_view.set_text_size(15);
     column.fixed(&links_view, 0);
@@ -312,6 +452,52 @@ fn main() {
                 // FIX: ignore stale responses from slower, earlier requests.
                 if page.request_id != request_counter.load(Ordering::SeqCst) { continue; }
                 *current_url.borrow_mut() = page.url.clone();
+                let send: Rc<dyn Fn(forms::Form, Option<usize>)> = {
+                    let tx = tx.clone();
+                    let wake = wake_tx.clone();
+                    let counter = request_counter.clone();
+                    let history = history.clone();
+                    let current_url = current_url.clone();
+                    let status = status.clone();
+                    let page_id = page.request_id;
+                    Rc::new(move |form, selected| {
+                        // Reject submissions from a page superseded by another request.
+                        if counter.load(Ordering::SeqCst) != page_id { return; }
+                        for c in &form.controls {
+                            if c.disabled || !c.required { continue; }
+                            let valid = match c.kind.as_str() {
+                                "hidden" | "submit" => true,
+                                "checkbox" => c.checked,
+                                "radio" => form.controls.iter().any(|r| !r.disabled && r.kind == "radio" && r.name == c.name && r.checked),
+                                _ => !c.value.is_empty(),
+                            };
+                            if !valid {
+                                let mut status = status.clone();
+                                status.set_label(&format!("{} is required", c.label));
+                                return;
+                            }
+                        }
+                        if form.controls.iter().any(|c| c.kind == "password" && !c.disabled && !c.value.is_empty())
+                            && !form.action.starts_with("https://") {
+                            let mut status = status.clone();
+                            status.set_label("Password submission requires HTTPS");
+                            return;
+                        }
+                        let previous = current_url.borrow().clone();
+                        if !previous.is_empty() { history.borrow_mut().push(previous); }
+                        let id = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tx = tx.clone();
+                        let wake = wake.clone();
+                        thread::spawn(move || {
+                            let mut page = submit_form(form, selected);
+                            page.request_id = id;
+                            let _ = tx.send(page);
+                            wake.send(());
+                        });
+                    })
+                };
+                let form_height = render_forms(&mut form_panel, page.forms, send);
+                column.fixed(&form_panel, form_height);
                 links_view.clear();
                 link_targets.borrow_mut().clear();
                 for (title, url) in &page.links {
