@@ -7,3 +7,5 @@ The Windows GitHub Actions workflow builds on pushes to main and feature branche
 To build locally: cargo build --release
 
 This is not a complete HTML/CSS/JavaScript browser and must not be described as standards compliant.
+
+Network policy: one shared in-memory cookie session, one active worker and one queued request. Password-bearing forms require HTTPS POST; HTTPS downgrade redirects are blocked. In-flight requests are not cancelled. Do not use this prototype for sensitive accounts.

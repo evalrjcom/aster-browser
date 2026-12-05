@@ -97,17 +97,22 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
     }
     result
 }
-pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
+// Enforce credential policy at the network boundary, not only in the GUI.
+fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
+    let password = form.controls.iter().any(|c| c.kind == "password" && !c.disabled && !c.name.is_empty() && !c.value.is_empty());
+    if password && (url.scheme() != "https" || form.method != "POST") {
+        return Err("Password submission requires HTTPS and POST".into());
+    }
+    Ok(())
+}
+pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
     let mut url = Url::parse(&form.action).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") { return Err("Only HTTP(S) form actions are allowed".into()); }
     if form.controls.iter().any(|c| c.kind == "file" && !c.disabled && !c.name.is_empty()) {
         return Err("File upload requires a file picker and is not implemented yet".into());
     }
+    validate_credentials(form, &url)?;
     let fields = pairs(form, submit_index);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
-        .build().map_err(|e| e.to_string())?;
     let mut response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
@@ -142,6 +147,14 @@ pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_policy() {
+        for (scheme, method, allowed) in [("http", "post", false), ("https", "get", false), ("https", "post", true)] {
+            let html = format!("<form method='{method}'><input type='password' name='pw' value='test'></form>");
+            let form = parse(&html, &format!("{scheme}://example.org/")).remove(0);
+            assert_eq!(validate_credentials(&form, &Url::parse(&form.action).unwrap()).is_ok(), allowed);
+        }
+    }
     #[test]
     fn parses_duckduckgo_style_search() {
         let forms = parse(r#"<form action="/lite/" method="post">

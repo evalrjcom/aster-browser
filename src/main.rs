@@ -1,10 +1,11 @@
 mod forms;
+mod network;
 use fltk::{
     app, browser::HoldBrowser, button::{Button, CheckButton}, menu::Choice, enums::{Align, CallbackTrigger, Color, Font},
     frame::Frame, group::{Flex, Scroll}, input::{Input, SecretInput, MultilineInput}, prelude::*, text::{TextBuffer, TextDisplay},
     window::Window,
 };
-use std::{io::Read, cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread, time::Duration};
+use std::{io::Read, cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread};
 use url::Url;
 use scraper::{Html, Selector};
 
@@ -80,19 +81,13 @@ fn normalize_duckduckgo(mut url: Url) -> Url {
     url
 }
 
-fn fetch_page(input: String) -> Page { fetch_page_inner(unwrap_search_redirect(&resolve_address(&input)), 0) }
+fn fetch_page(client: &reqwest::blocking::Client, input: String) -> Page { fetch_page_inner(client, unwrap_search_redirect(&resolve_address(&input)), 0) }
 
-fn fetch_page_inner(input: String, redirect_depth: u8) -> Page {
+fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_depth: u8) -> Page {
     let url = unwrap_search_redirect(&resolve_address(&input));
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new() };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !matches!(parsed.scheme(), "http" | "https") { return error("Only HTTP and HTTPS are supported".into()); }
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("AsterBrowser/0.1")
-        .build() {
-            Ok(c) => c, Err(e) => return error(e.to_string())
-        };
     let mut response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
     let code = response.status();
     let final_url = response.url().to_string();
@@ -109,7 +104,7 @@ fn fetch_page_inner(input: String, redirect_depth: u8) -> Page {
     let html = String::from_utf8_lossy(&bytes).into_owned();
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
-            return fetch_page_inner(target, 1);
+            return fetch_page_inner(client, target, 1);
         }
     }
     let title = extract_title(&html).unwrap_or_else(|| final_url.clone());
@@ -128,8 +123,8 @@ fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
     Some(target.to_string())
 }
 
-fn submit_form(form: forms::Form, selected: Option<usize>) -> Page {
-    match forms::submit(&form, selected) {
+fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: Option<usize>) -> Page {
+    match forms::submit(client, &form, selected) {
         Ok((url, html, status)) => {
             let title = extract_title(&html).unwrap_or_else(|| url.clone());
             let body = plain_text(&html);
@@ -352,6 +347,8 @@ fn render_forms(
     (y - panel.y() + 8).min(240)
 }
 
+enum Job { Navigate(String), Submit(forms::Form, Option<usize>) }
+
 fn main() {
     let app = app::App::default();
     let mut win = Window::default().with_size(1050, 740).with_label("Aster Browser");
@@ -396,26 +393,46 @@ fn main() {
     let current_url = Rc::new(RefCell::new(String::new()));
     let request_counter = std::sync::Arc::new(AtomicU64::new(0));
 
+    // One worker and one queued request bound resource use.
+    let client = match network::create_client() {
+        Ok(client) => client,
+        Err(e) => { fltk::dialog::alert_default(&format!("Network initialization failed: {e}")); return; }
+    };
+    let (jobs, job_rx) = mpsc::sync_channel::<(u64, Job)>(1);
+    let worker_tx = tx.clone();
+    let worker_wake = wake_tx.clone();
+    thread::spawn(move || {
+        while let Ok((id, job)) = job_rx.recv() {
+            let mut page = match job {
+                Job::Navigate(input) => fetch_page(&client, input),
+                Job::Submit(form, selected) => submit_form(&client, form, selected),
+            };
+            page.request_id = id;
+            if worker_tx.send(page).is_err() { break; }
+            worker_wake.send(());
+        }
+    });
+    let enqueue = {
+        let counter = request_counter.clone();
+        let mut status = status.clone();
+        Rc::new(RefCell::new(move |job: Job| {
+            let id = counter.load(Ordering::SeqCst) + 1;
+            if jobs.try_send((id, job)).is_err() {
+                status.set_label("Network busy; try again shortly");
+                false
+            } else { counter.store(id, Ordering::SeqCst); status.set_label("Loading…"); true }
+        }))
+    };
     let link_targets = Rc::new(RefCell::new(Vec::<String>::new()));
     let navigate = {
-        let tx = tx.clone();
-        let wake_tx = wake_tx.clone();
+        let enqueue = enqueue.clone();
         let history = history.clone();
         let current_url = current_url.clone();
-        let request_counter = request_counter.clone();
         move |input: String| {
-            // FIX: history records the previous displayed page, not the requested input.
             let previous = current_url.borrow().clone();
-            if !previous.is_empty() && previous != input { history.borrow_mut().push(previous); }
-            let request_id = request_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let tx = tx.clone();
-            let wake = wake_tx.clone();
-            thread::spawn(move || {
-                let mut page = fetch_page(input);
-                page.request_id = request_id;
-                let _ = tx.send(page);
-                wake.send(());
-            });
+            if (enqueue.borrow_mut())(Job::Navigate(input.clone())) && !previous.is_empty() && previous != input {
+                history.borrow_mut().push(previous);
+            }
         }
     };
     {
@@ -431,22 +448,12 @@ fn main() {
         address_input.set_callback(move |_| navigate(address_for_callback.value()));
     }
     {
-        let tx = tx.clone();
-        let wake = wake_tx.clone();
+        let enqueue = enqueue.clone();
         let history = history.clone();
-        let request_counter = request_counter.clone();
         back.set_callback(move |_| {
-            // FIX: don't re-add the current page when navigating backward.
-            if let Some(previous) = history.borrow_mut().pop() {
-                let id = request_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                let tx = tx.clone();
-                let wake = wake.clone();
-                thread::spawn(move || {
-                    let mut page = fetch_page(previous);
-                    page.request_id = id;
-                    let _ = tx.send(page);
-                    wake.send(());
-                });
+            let previous = history.borrow().last().cloned();
+            if let Some(previous) = previous {
+                if (enqueue.borrow_mut())(Job::Navigate(previous)) { history.borrow_mut().pop(); }
             }
         });
     }
@@ -470,8 +477,7 @@ fn main() {
                 if page.request_id != request_counter.load(Ordering::SeqCst) { continue; }
                 *current_url.borrow_mut() = page.url.clone();
                 let send: Rc<dyn Fn(forms::Form, Option<usize>)> = {
-                    let tx = tx.clone();
-                    let wake = wake_tx.clone();
+                    let enqueue = enqueue.clone();
                     let counter = request_counter.clone();
                     let history = history.clone();
                     let current_url = current_url.clone();
@@ -501,16 +507,10 @@ fn main() {
                             return;
                         }
                         let previous = current_url.borrow().clone();
-                        if !previous.is_empty() { history.borrow_mut().push(previous); }
-                        let id = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                        let tx = tx.clone();
-                        let wake = wake.clone();
-                        thread::spawn(move || {
-                            let mut page = submit_form(form, selected);
-                            page.request_id = id;
-                            let _ = tx.send(page);
-                            wake.send(());
-                        });
+                        if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {
+                            history.borrow_mut().push(previous);
+                        }
+                    });
                     })
                 };
                 let form_height = render_forms(&mut form_panel, page.forms, send);
