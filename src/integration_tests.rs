@@ -120,7 +120,7 @@ fn active_get_is_cancelled() {
         // Keep the HTTP server waiting; cancellation must not need a response.
         let _ = done_rx.recv_timeout(Duration::from_secs(5));
     });
-    let (_blocking, client) = network::create_clients().unwrap();
+    let (_blocking, client) = network::create_clients(Default::default()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

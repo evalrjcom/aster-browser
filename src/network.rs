@@ -1,4 +1,13 @@
-use reqwest::{blocking::Client, redirect::Policy};
+use reqwest::{
+    blocking::Client,
+    cookie::{CookieStore, Jar},
+    header::HeaderValue,
+    redirect::Policy,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use url::Url;
 
@@ -17,14 +26,24 @@ fn redirect_allowed(target: &Url, previous: &[Url]) -> bool {
         && previous.len() < 10
 }
 
-fn policy() -> Policy {
-    Policy::custom(|attempt| {
-        let preserves_body = matches!(attempt.status().as_u16(), 307 | 308);
-        let cross_origin = attempt
-            .previous()
-            .last()
-            .is_some_and(|u| !same_origin(u, attempt.url()));
-        if redirect_allowed(attempt.url(), attempt.previous()) && !(preserves_body && cross_origin)
+fn repeats_request(target: &Url, previous: &[Url]) -> bool {
+    // Fragments are local to the browser and never distinguish HTTP requests.
+    previous
+        .iter()
+        .any(|url| url.as_str().split('#').next() == target.as_str().split('#').next())
+}
+
+fn policy(may_send_body: bool) -> Policy {
+    Policy::custom(move |attempt| {
+        let status = attempt.status().as_u16();
+        let previous = attempt.previous();
+        let target = attempt.url();
+        let cross_origin = previous.last().is_some_and(|u| !same_origin(u, target));
+        // Permit the first POST/redirect/GET step to revisit the original URL.
+        let may_change_method = may_send_body && previous.len() == 1 && matches!(status, 301..=303);
+        if redirect_allowed(target, previous)
+            && (may_change_method || !repeats_request(target, previous))
+            && !(may_send_body && matches!(status, 307 | 308) && cross_origin)
         {
             attempt.follow()
         } else {
@@ -32,12 +51,39 @@ fn policy() -> Policy {
         }
     })
 }
-fn blocking_with_jar(jar: std::sync::Arc<reqwest::cookie::Jar>) -> Result<Client, reqwest::Error> {
+#[derive(Default)]
+pub struct SessionCookies {
+    jar: Jar,
+    observed: AtomicBool,
+}
+
+impl SessionCookies {
+    pub fn allows_cache(&self) -> bool {
+        !self.observed.load(Ordering::Relaxed)
+    }
+}
+
+impl CookieStore for SessionCookies {
+    fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        // Set-Cookie on intermediate redirects also invalidates anonymous cached pages.
+        let mut headers = headers.peekable();
+        if headers.peek().is_some() {
+            self.observed.store(true, Ordering::Relaxed);
+            self.jar.set_cookies(&mut headers, url);
+        }
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        self.jar.cookies(url)
+    }
+}
+
+fn blocking_with_jar(jar: Arc<SessionCookies>) -> Result<Client, reqwest::Error> {
     Client::builder()
         .cookie_provider(jar)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(policy())
+        .redirect(policy(true))
         .referer(false)
         .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
         .build()
@@ -45,17 +91,17 @@ fn blocking_with_jar(jar: std::sync::Arc<reqwest::cookie::Jar>) -> Result<Client
 
 #[cfg(test)]
 pub fn create_client() -> Result<Client, reqwest::Error> {
-    blocking_with_jar(std::sync::Arc::new(reqwest::cookie::Jar::default()))
+    blocking_with_jar(Arc::new(SessionCookies::default()))
 }
-pub fn create_clients() -> Result<(Client, reqwest::Client), reqwest::Error> {
-    // Both request paths share the same cookie jar and redirect policy.
-    let jar = std::sync::Arc::new(reqwest::cookie::Jar::default());
+pub fn create_clients(
+    jar: Arc<SessionCookies>,
+) -> Result<(Client, reqwest::Client), reqwest::Error> {
     let blocking = blocking_with_jar(jar.clone())?;
     let asynchronous = reqwest::Client::builder()
         .cookie_provider(jar)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(policy())
+        .redirect(policy(false))
         .referer(false)
         .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
         .build()?;
@@ -69,9 +115,43 @@ mod tests {
     fn redirect_policy() {
         let secure = Url::parse("https://example.org/").unwrap();
         let plain = Url::parse("http://example.org/").unwrap();
-        assert!(!redirect_allowed(&plain, &[secure.clone()]));
+        assert!(!redirect_allowed(&plain, std::slice::from_ref(&secure)));
         assert!(redirect_allowed(&secure, &[plain]));
-        assert!(!redirect_allowed(&secure, &vec![secure.clone(); 10]));
+        let other = Url::parse("https://other.example/").unwrap();
+        assert!(!redirect_allowed(&secure, &vec![other; 10]));
+        let fragment = Url::parse("https://example.org/#fragment").unwrap();
+        assert!(repeats_request(&fragment, &[secure]));
+    }
+
+    #[test]
+    fn all_cache_control_lines_are_checked() {
+        use reqwest::header::{HeaderMap, CACHE_CONTROL};
+        let url = Url::parse("https://example.org/").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=100"),
+        );
+        assert_eq!(cache_seconds(&headers, &url, true), 60);
+        headers.append(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        assert_eq!(cache_seconds(&headers, &url, true), 0);
+        headers.remove(CACHE_CONTROL);
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=100, max-age=0"),
+        );
+        assert_eq!(cache_seconds(&headers, &url, true), 0);
+    }
+
+    #[test]
+    fn cookie_observation_disables_anonymous_cache() {
+        let jar = SessionCookies::default();
+        let url = Url::parse("https://example.org/").unwrap();
+        assert!(jar.allows_cache());
+        let header = HeaderValue::from_static("session=present; Secure");
+        jar.set_cookies(&mut std::iter::once(&header), &url);
+        assert!(!jar.allows_cache());
+        assert_eq!(jar.cookies(&url).unwrap(), "session=present");
     }
 }
 
@@ -105,33 +185,48 @@ fn cache_seconds(headers: &reqwest::header::HeaderMap, url: &Url, success: bool)
     {
         return 0;
     }
-    let c = headers
-        .get(CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let terms: Vec<_> = c.split(',').map(str::trim).collect();
-    if !terms.contains(&"public")
-        || terms.iter().any(|t| {
-            t.starts_with("private") || t.starts_with("no-store") || t.starts_with("no-cache")
-        })
-    {
+    let mut public = false;
+    let mut max_age = None;
+    for value in headers.get_all(CACHE_CONTROL) {
+        let Ok(value) = value.to_str() else { return 0 };
+        for term in value.split(',') {
+            let (directive, argument) = term.trim().split_once('=').unwrap_or((term.trim(), ""));
+            match directive.trim().to_ascii_lowercase().as_str() {
+                "private" | "no-store" | "no-cache" => return 0,
+                "public" if argument.is_empty() => public = true,
+                "max-age" => {
+                    let Ok(age) = argument.trim().trim_matches('"').parse::<u64>() else {
+                        return 0;
+                    };
+                    if max_age.replace(age).is_some() {
+                        return 0;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !public {
         return 0;
     }
-    let age = headers
-        .get(AGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    terms
-        .iter()
-        .find_map(|t| {
-            t.strip_prefix("max-age=")
-                .and_then(|v| v.parse::<u64>().ok())
-        })
-        .unwrap_or(0)
-        .saturating_sub(age)
-        .min(60)
+    let mut ages = headers.get_all(AGE).iter();
+    let age = match ages.next() {
+        None => 0,
+        Some(value) => {
+            let Some(age) = value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+            else {
+                return 0;
+            };
+            if ages.next().is_some() {
+                return 0;
+            }
+            age
+        }
+    };
+    max_age.unwrap_or(0).saturating_sub(age).min(60)
 }
 pub fn download(client: &Client, url: &str, path: &std::path::Path) -> Result<(), String> {
     use std::io::{Read, Write};

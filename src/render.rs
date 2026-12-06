@@ -1,6 +1,8 @@
 //! Compact HTML and CSS rendering for the native text view.
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashMap;
+use std::{ops::Range, sync::Arc};
+use url::Url;
 
 #[derive(Clone, Debug, Default)]
 pub struct Appearance {
@@ -47,9 +49,9 @@ fn specificity(selector: &str) -> Option<(u32, u32, u32)> {
     Some((ids, classes, types))
 }
 type Rank = (bool, bool, u32, u32, u32, usize);
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Cascade {
-    values: HashMap<String, (Rank, String)>,
+    values: HashMap<String, (Rank, Arc<str>)>,
 }
 impl Cascade {
     fn add(&mut self, style: &str, inline: bool, specificity: (u32, u32, u32), order: usize) {
@@ -71,7 +73,7 @@ impl Cascade {
             ) {
                 continue;
             }
-            if value.is_empty() {
+            if value.is_empty() || value.len() > 64 {
                 continue;
             }
             // Compare importance, inline origin, specificity, then source order.
@@ -84,18 +86,20 @@ impl Cascade {
                 order,
             );
             if self.values.get(&key).is_none_or(|(old, _)| rank >= *old) {
-                self.values.insert(key, (rank, value.to_owned()));
+                self.values.insert(key, (rank, Arc::from(value)));
+            }
+        }
+    }
+    fn merge(&mut self, other: &Self) {
+        for (key, (rank, value)) in &other.values {
+            if self.values.get(key).is_none_or(|(old, _)| rank >= old) {
+                self.values.insert(key.clone(), (*rank, value.clone()));
             }
         }
     }
     fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(|(_, v)| v.as_str())
+        self.values.get(key).map(|(_, v)| v.as_ref())
     }
-}
-fn inline_cascade(style: &str) -> Cascade {
-    let mut cascade = Cascade::default();
-    cascade.add(style, true, (0, 0, 0), usize::MAX);
-    cascade
 }
 fn color(value: &str) -> Option<(u8, u8, u8)> {
     let v = value.trim().to_ascii_lowercase();
@@ -138,10 +142,9 @@ fn font_size(value: &str, parent: i32) -> Option<i32> {
         15.0 * v.trim().parse::<f32>().ok()?
     } else if let Some(v) = value.strip_suffix("em") {
         parent as f32 * v.trim().parse::<f32>().ok()?
-    } else if let Some(v) = value.strip_suffix('%') {
-        parent as f32 * v.trim().parse::<f32>().ok()? / 100.0
     } else {
-        return None;
+        let v = value.strip_suffix('%')?;
+        parent as f32 * v.trim().parse::<f32>().ok()? / 100.0
     };
     if !n.is_finite() {
         return None;
@@ -159,27 +162,232 @@ fn appearance(c: &Cascade, parent: &Appearance) -> Appearance {
             .or(parent.size),
     }
 }
-fn newline(out: &mut String) {
-    while out.ends_with(' ') {
-        out.pop();
+#[derive(Clone)]
+pub struct Link {
+    // FLTK text buffers index UTF-8 bytes.
+    pub bytes: Range<usize>,
+    pub target: Arc<str>,
+}
+
+#[derive(Default)]
+struct DocumentText {
+    text: String,
+    links: Vec<Link>,
+    pending_space: bool,
+    limited: bool,
+    remaining: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Visit<'a> {
+    link: Option<&'a Arc<str>>,
+    visible: bool,
+    depth: usize,
+    ordinal: Option<i32>,
+}
+
+impl DocumentText {
+    fn newline(&mut self) {
+        self.pending_space = false;
+        if !self.text.is_empty() && !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
     }
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+
+    fn append(&mut self, value: &str, link: Option<&Arc<str>>) {
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let start = self.text.len();
+        for ch in value.chars() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
+                self.pending_space = !self.text.is_empty() && !self.text.ends_with('\n');
+                continue;
+            }
+            let needed = usize::from(self.pending_space) + ch.len_utf8();
+            if needed > LIMIT.saturating_sub(self.text.len()) {
+                self.limited = true;
+                break;
+            }
+            if std::mem::take(&mut self.pending_space) {
+                self.text.push(' ');
+            }
+            self.text.push(ch);
+        }
+        let end = self.text.len();
+        if let Some(target) = link.filter(|_| start < end) {
+            if let Some(last) = self.links.last_mut() {
+                if last.bytes.end == start && Arc::ptr_eq(&last.target, target) {
+                    last.bytes.end = end;
+                    return;
+                }
+            }
+            if self.links.len() < 2048 {
+                let start = start + usize::from(self.text.as_bytes()[start] == b' ');
+                self.links.push(Link {
+                    bytes: start..end,
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+
+    fn visit(
+        &mut self,
+        element: ElementRef<'_>,
+        style_for: &impl Fn(ElementRef<'_>) -> Cascade,
+        base: Option<&Url>,
+        parent: Visit<'_>,
+    ) {
+        let tag = element.value().name();
+        if matches!(
+            tag,
+            "script" | "style" | "head" | "svg" | "select" | "template" | "textarea"
+        ) || element.value().attr("hidden").is_some()
+        {
+            return;
+        }
+        let style = style_for(element);
+        if style
+            .get("display")
+            .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        {
+            return;
+        }
+        let visible = match style
+            .get("visibility")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("hidden" | "collapse") => false,
+            Some("visible") => true,
+            _ => parent.visible,
+        };
+        // Carry visibility down once per element. A descendant may override visibility,
+        // but display:none prunes the whole subtree.
+        let target: Option<Arc<str>> = (tag == "a")
+            .then(|| {
+                let href = element.value().attr("href")?;
+                if href.len() > 4096 {
+                    return None;
+                }
+                let url = base?.join(href).ok().filter(crate::network::safe_url)?;
+                Some(Arc::from(crate::unwrap_search_redirect(url.as_str())))
+            })
+            .flatten();
+        let link = if tag == "a" {
+            target.as_ref()
+        } else {
+            parent.link
+        };
+        let block = matches!(
+            tag,
+            "h1" | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "p"
+                | "div"
+                | "br"
+                | "section"
+                | "article"
+                | "tr"
+                | "pre"
+                | "blockquote"
+                | "ul"
+                | "ol"
+                | "li"
+        );
+        if block {
+            self.newline();
+        }
+        if visible {
+            match tag {
+                "li" if parent.ordinal.is_some() => {
+                    self.append(&format!("{}. ", parent.ordinal.unwrap()), None)
+                }
+                "li" if element
+                    .parent()
+                    .and_then(ElementRef::wrap)
+                    .is_some_and(|p| p.value().name() == "ul") =>
+                {
+                    self.append("• ", None)
+                }
+                "img" => {
+                    if let Some(alt) = element.value().attr("alt").filter(|v| !v.trim().is_empty())
+                    {
+                        self.append("[Image: ", link);
+                        self.append(alt, link);
+                        self.append("] ", link);
+                    }
+                }
+                "td" | "th" if !self.text.ends_with('\n') && !self.text.is_empty() => {
+                    self.append(" | ", None)
+                }
+                _ => {}
+            }
+        }
+        let mut ordinal = element
+            .value()
+            .attr("start")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(1);
+        for child in element.children() {
+            if self.limited || self.remaining == 0 {
+                self.limited = true;
+                break;
+            }
+            self.remaining -= 1;
+            if let Some(child) = ElementRef::wrap(child) {
+                if parent.depth >= 128 {
+                    self.limited = true;
+                    break;
+                }
+                let number = if tag == "ol" && child.value().name() == "li" {
+                    let number = ordinal;
+                    ordinal = ordinal.saturating_add(1);
+                    Some(number)
+                } else {
+                    None
+                };
+                self.visit(
+                    child,
+                    style_for,
+                    base,
+                    Visit {
+                        link,
+                        visible,
+                        depth: parent.depth + 1,
+                        ordinal: number,
+                    },
+                );
+            } else if visible {
+                if let Some(value) = child.value().as_text() {
+                    self.append(value, link);
+                }
+            }
+        }
+        if block {
+            self.newline();
+        }
     }
 }
+
 #[cfg(test)]
 pub fn render(html: &str) -> (String, Appearance) {
-    render_document(&Html::parse_document(html))
+    let (body, appearance, _) = render_document(&Html::parse_document(html), "");
+    (body, appearance)
 }
-pub fn render_document(doc: &Html) -> (String, Appearance) {
+
+pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>) {
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else {
-        return (String::new(), Appearance::default());
+        return (String::new(), Appearance::default(), Vec::new());
     };
-    let mut cascades = HashMap::new();
+    let mut cascades = HashMap::<_, Cascade>::new();
     let mut rules_left = 256usize;
     let mut selectors_left = 256usize;
     let mut matches_left = 100000usize;
     let mut order = 0usize;
+    let mut candidates_left = 1_000_000usize;
     // Bounded author stylesheet rules, ranked by supported selector specificity.
     for sheet in doc.select(&Selector::parse("style").unwrap()).take(16) {
         let css = sheet.text().collect::<String>();
@@ -210,121 +418,76 @@ pub fn render_document(doc: &Html) -> (String, Appearance) {
                 let Ok(selector) = Selector::parse(raw) else {
                     continue;
                 };
-                for element in doc.select(&selector).take(matches_left.min(10000)) {
-                    matches_left -= 1;
-                    cascades
-                        .entry(element.id())
-                        .or_insert_with(Cascade::default)
-                        .add(style, false, rank, order);
+                let mut declarations = Cascade::default();
+                declarations.add(style, false, rank, order);
+                if declarations.values.is_empty() {
+                    continue;
+                }
+                for candidate in doc.root_element().descendants().take(candidates_left) {
+                    candidates_left -= 1;
+                    if let Some(element) =
+                        ElementRef::wrap(candidate).filter(|e| selector.matches(e))
+                    {
+                        matches_left -= 1;
+                        cascades
+                            .entry(element.id())
+                            .or_default()
+                            .merge(&declarations);
+                        if matches_left == 0 {
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
-    // Inline declarations enter the same cascade; author !important beats normal inline.
-    for element in doc.select(&Selector::parse("[style]").unwrap()).take(10000) {
-        if let Some(style) = element.value().attr("style") {
-            cascades
-                .entry(element.id())
-                .or_insert_with(Cascade::default)
-                .add(style, true, (0, 0, 0), usize::MAX);
+    let style_for = |element: ElementRef<'_>| {
+        let mut style = cascades.get(&element.id()).cloned().unwrap_or_default();
+        if let Some(inline) = element.value().attr("style") {
+            style.add(inline, true, (0, 0, 0), usize::MAX);
         }
-    }
-    let default = Cascade::default();
+        style
+    };
     let root = doc.root_element();
-    let root_appearance = appearance(
-        cascades.get(&root.id()).unwrap_or(&default),
-        &Appearance::default(),
-    );
-    let mut page_appearance = appearance(
-        cascades.get(&body.id()).unwrap_or(&default),
-        &root_appearance,
-    );
+    let root_style = style_for(root);
+    let root_appearance = appearance(&root_style, &Appearance::default());
+    let mut page_appearance = appearance(&style_for(body), &root_appearance);
     // The text viewport paints the body background, falling back to the root background.
     page_appearance.background = page_appearance.background.or(root_appearance.background);
-    let mut text = String::new();
-    // AUDIT: bound text traversal and rendered output independently of transfer size.
-    for node in body.descendants().take(100000) {
-        if text.len() > 2 * 1024 * 1024 {
-            text.push_str("\n[Rendering limit reached]");
-            break;
-        }
-        let mut display_hidden = false;
-        let mut inherited_visibility = None;
-        // display:none suppresses the entire subtree. visibility is inherited but can be
-        // overridden on a descendant, so the nearest explicit non-inherit value wins.
-        for element in std::iter::once(node)
-            .chain(node.ancestors())
-            .filter_map(ElementRef::wrap)
-            .take(256)
-        {
-            let tag = element.value().name();
-            if matches!(
-                tag,
-                "script" | "style" | "head" | "svg" | "select" | "template" | "textarea"
-            ) || element.value().attr("hidden").is_some()
-            {
-                display_hidden = true;
-                break;
-            }
-            // Handle inline styles beyond the stylesheet matching budget conservatively.
-            let fallback = element.value().attr("style").map(inline_cascade);
-            let style = cascades.get(&element.id()).or(fallback.as_ref());
-            if let Some(style) = style {
-                if style
-                    .get("display")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("none"))
-                {
-                    display_hidden = true;
-                    break;
-                }
-                if inherited_visibility.is_none() {
-                    if let Some(v) = style.get("visibility") {
-                        if !v.eq_ignore_ascii_case("inherit") {
-                            inherited_visibility = Some(
-                                v.eq_ignore_ascii_case("hidden")
-                                    || v.eq_ignore_ascii_case("collapse"),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        let is_hidden = display_hidden || inherited_visibility == Some(true);
-        if is_hidden {
-            continue;
-        }
-        if let Some(e) = ElementRef::wrap(node) {
-            match e.value().name() {
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "div" | "br" | "section"
-                | "article" | "tr" | "pre" | "blockquote" => newline(&mut text),
-                "li" => {
-                    newline(&mut text);
-                    text.push_str("• ");
-                }
-                "td" | "th" => {
-                    if !text.ends_with('\n') && !text.is_empty() {
-                        text.push_str(" | ");
-                    }
-                }
-                "img" => {
-                    if let Some(alt) = e.value().attr("alt") {
-                        if !alt.trim().is_empty() {
-                            text.push_str(&format!("[Image: {}] ", alt.trim()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if let Some(value) = node.value().as_text() {
-            let part = value.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !part.is_empty() {
-                text.push_str(&part);
-                text.push(' ');
-            }
-        }
+    let base = crate::document_base(doc, url);
+    let mut rendered = DocumentText {
+        remaining: 100_000,
+        ..DocumentText::default()
+    };
+    if !root_style
+        .get("display")
+        .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        && root.value().attr("hidden").is_none()
+    {
+        let visible = !root_style.get("visibility").is_some_and(|v| {
+            v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
+        });
+        rendered.visit(
+            body,
+            &style_for,
+            base.as_ref(),
+            Visit {
+                link: None,
+                visible,
+                depth: 0,
+                ordinal: None,
+            },
+        );
     }
-    (text.trim().to_owned(), page_appearance)
+    if rendered.limited {
+        rendered.newline();
+        rendered.text.push_str("[Rendering limit reached]");
+    } else if rendered.text.ends_with('\n') {
+        rendered.text.pop();
+    }
+    (rendered.text, page_appearance, rendered.links)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +523,23 @@ mod tests {
         assert!(!text.contains("Secret"));
         assert!(text.contains("Visible"));
     }
+    #[test]
+    fn ordered_lists_and_adjacent_inline_text() {
+        let (text, _) =
+            render("<p><b>un</b>broken&nbsp;text</p><ol start=3><li>Three<li>Four</ol>After");
+        assert_eq!(text, "unbroken\u{a0}text\n3. Three\n4. Four\nAfter");
+    }
+
+    #[test]
+    fn text_budget_keeps_link_offsets_on_utf8_boundaries() {
+        let html = format!("<a href='/target'>{}</a>", "界".repeat(750_000));
+        let (text, _, links) =
+            render_document(&Html::parse_document(&html), "https://example.org/");
+        let range = links[0].bytes.clone();
+        assert!(range.end <= 2 * 1024 * 1024 && text.is_char_boundary(range.end));
+        assert!(text.ends_with("[Rendering limit reached]"));
+    }
+
     #[test]
     fn lists_tables_and_alt() {
         let (text,_)=render("<ul><li>One</li><li>Two</li></ul><table><tr><td>A</td><td>B</td></tr></table><img alt='Map'>");

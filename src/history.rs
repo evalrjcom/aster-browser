@@ -20,6 +20,13 @@ impl<T> History<T> {
         }
         self.cursor = Some(self.entries.len() - 1);
     }
+    pub fn replace_current(&mut self, value: T) {
+        if let Some(cursor) = self.cursor {
+            self.entries[cursor] = value;
+        } else {
+            self.push(value);
+        }
+    }
     pub fn can_back(&self) -> bool {
         self.cursor.is_some_and(|i| i > 0)
     }
@@ -46,6 +53,18 @@ impl<T> History<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reload_replaces_current_entry_and_preserves_forward_history() {
+        let mut h = History::new(3);
+        h.push(1);
+        h.push(2);
+        assert_eq!(h.back(), Some(&1));
+        h.replace_current(9);
+        assert_eq!(h.forward(), Some(&2));
+        assert_eq!(h.back(), Some(&9));
+        assert!(!h.can_back());
+    }
+
     #[test]
     fn truncates_forward_and_bounds_history() {
         let mut h = History::new(3);
