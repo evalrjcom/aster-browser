@@ -5,10 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
-  group: linux-${{ github.ref }}
+  group: linux-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   linux:
@@ -18,21 +19,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - name: Install FLTK Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libxrandr-dev libgl1-mesa-dev libglu1-mesa-dev libfontconfig1-dev libpango1.0-dev libasound2-dev
+          sudo apt-get install -y build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libxrandr-dev libgl1-mesa-dev libglu1-mesa-dev libfontconfig1-dev libpango1.0-dev libasound2-dev xvfb xauth xdotool
       - uses: Swatinem/rust-cache@v2
-      - name: Check source
-        run: cargo clippy --locked --all-targets
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --locked
       - name: Build Linux executable
         run: cargo build --locked --release
+      - name: Exercise the native browser on a loopback site
+        run: xvfb-run -a -s "-screen 0 1200x900x24" python3 tests/gui_smoke.py target/release/aster-browser
       - name: Package Linux binary
         run: |
-          tar -czf aster-browser-linux-x64.tar.gz -C target/release aster-browser
+          tar -czf aster-browser-linux-x64.tar.gz -C target/release aster-browser -C "$GITHUB_WORKSPACE" README.md README-build.md CHANGELOG.md
           sha256sum aster-browser-linux-x64.tar.gz > SHA256SUMS-linux.txt
       - uses: actions/upload-artifact@v4
         with:

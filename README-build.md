@@ -1,26 +1,24 @@
-# Aster Browser 0.2.1 development build
+# Build and verify Aster Browser 0.2.1
 
-Native Rust/FLTK text browser. Start with DuckDuckGo Lite or use engine prefixes in the address bar. Forms use native controls and support GET/POST; selected files require same-origin HTTPS multipart POST. Binary resources expose a Download button. Downloads never overwrite existing files. There are bounded response and upload sizes, a session cookie jar, no HTTPS downgrade redirects, and a limited opt-in cache for explicitly public responses without forms (use `--public-cache`; off by default).
+Install stable Rust with rustfmt and Clippy. On Windows, install the MSVC C++ build tools. On Debian or Ubuntu, install the FLTK native library development packages listed in [Linux CI](.github/workflows/linux.yml). The FLTK build uses its platform C++ bundle.
 
-HTML5 parsing, text rendering, internal links and a limited inline CSS cascade are implemented. This is not a full graphical CSS layout engine. JavaScript is off by default. To test the experimental QuickJS-NG DOM, run `aster-browser.exe --experimental-js`. Inline scripts only, per-document runtime, memory and execution budgets, no native APIs/network/modules and conservative CSP blocking. Not a production browser sandbox; do not enable experimental JavaScript on untrusted sites. DOM changes currently update the rendered text and title only; no event loop or script-created native controls.
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+```
 
-CI: Windows MSVC release build, tests, Clippy and advisory formatting diagnostics. Download artifacts from Actions after success. New versions create draft prereleases; use the manual release workflow with publish enabled to validate and publish.
+Run `target/release/aster-browser` on Linux or `target/release/aster-browser.exe` on Windows. Pass an optional URL or quoted search query to open it on startup. The Linux GUI regression uses Python 3, Xvfb, xauth and xdotool.
 
+```sh
+xvfb-run -a -s "-screen 0 1200x900x24" python3 tests/gui_smoke.py target/release/aster-browser
+```
 
-## 0.2.1 audit
+## Builds and release verification
 
-- Honor HTTP charset and byte-order marks; treat non-HTML as text, not scripts or forms.
-- Ask before cross-origin form submission, reject oversized forms rather than sending partial values, preserve select order and search pagination.
-- Limit CSS and JavaScript work/output; respect basic HTML base URLs and reject credential-bearing links.
-- Verify the checksum against the uploaded ZIP digest for each future prerelease.
+Windows CI builds with the x64 MSVC target and uploads both an executable and a ZIP with a checksum. Linux CI builds and smoke-tests the release executable, then uploads a tarball with a checksum. Both workflows use the committed lockfile. RustSec scans the lockfile on pull requests, development pushes and a weekly schedule.
 
-The browser remains experimental; full CSS/DOM compliance, OS-level JS isolation and interactive Windows testing are not complete.
+The prerelease workflow uses all three checks. It prepares a draft containing the Windows ZIP, Linux tarball, lockfile, source commit, and SHA-256 manifest. Publishing requires a manual run on the matching source revision with `publish` enabled. The workflow verifies the stored assets and checksums before publishing. Experimental releases are marked as prereleases.
 
-## Engineering improvements
-
-- `Cargo.lock` is committed; all ordinary build, test and release steps use `--locked`.
-- QuickJS runs in a dedicated child of the browser executable, with bounded JSON IPC, an empty environment (except Windows SystemRoot), and a three-second wall-clock deadline. It is not an OS-level privilege sandbox; do not enable experimental JavaScript on untrusted websites.
-- The experimental DOM provides limited lifecycle and custom event dispatch, basic tree mutation and text/title output. Native UI event dispatch and full standards compliance remain incomplete.
-- A single parsed HTML document is shared by the title, text renderer, links, forms and script preparation. CSS cascade supports a bounded subset of simple selectors, specificity, importance and body/root inheritance; graphical layout is still out of scope.
-- Tokio cancels superseded GET network futures. Explicit POSTs and downloads are never silently discarded. Back/Forward restore up to eight in-memory document snapshots without reissuing POST requests; snapshots omit password and local file picker values.
-- Windows and Linux CI build and run tests, including a real subprocess protocol fixture and local HTTP cancellation fixture. RustSec scans the lockfile on relevant changes and on a weekly schedule. Linux binaries require standard desktop libraries.
+Verify a downloaded release bundle alongside its manifest and the other release assets with `sha256sum --check SHA256SUMS.txt`. On Windows PowerShell, compare `Get-FileHash <asset> -Algorithm SHA256` with the corresponding line in the manifest.
