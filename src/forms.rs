@@ -51,6 +51,7 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
     let mut forms = Vec::new();
     // AUDIT: bound form and control counts to limit native widget allocation.
     for form in document.select(&form_sel).take(16) {
+        let mut over_budget=false;
         let action_attr = attr(&form, "action");
         let base_url = Url::parse(base).ok();
         let base_selector=Selector::parse("base[href]").unwrap();
@@ -62,14 +63,14 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
         let enctype = { let e = attr(&form, "enctype").to_ascii_lowercase(); if e.is_empty() { "application/x-www-form-urlencoded".to_string() } else { e } };
         let mut controls = Vec::new();
         // HTML associates controls with their explicit form owner or nearest enclosing form.
-        for el in document.select(&control_sel).take(4096) {
-            if controls.len() >= 64 { break; }
+        for el in document.select(&control_sel).take(4097) {
             let owns=if let Some(owner)=el.value().attr("form") {
                 form.value().attr("id").is_some_and(|id|id==owner)
             } else {
                 el.ancestors().filter_map(ElementRef::wrap).find(|p|p.value().name()=="form").is_some_and(|p|p.id()==form.id())
             };
             if !owns { continue; }
+            if controls.len()>=64 {over_budget=true;break;}
             let tag = el.value().name();
             let kind = if tag == "input" {
                 let t = attr(&el, "type").to_ascii_lowercase();
@@ -87,7 +88,8 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
             if kind == "file" { value.clear(); }
             if kind == "textarea" { value = el.text().collect::<String>(); }
             if kind == "select" {
-                for opt in el.select(&option_sel).take(128) {
+                for (i,opt) in el.select(&option_sel).take(129).enumerate() {
+                    if i>=128 {over_budget=true;break;}
                     if opt.value().attr("disabled").is_some() || opt.ancestors().filter_map(ElementRef::wrap).any(|p| p.value().name()=="optgroup" && p.value().attr("disabled").is_some()) { continue; }
                     let text = opt.text().collect::<String>().trim().to_owned();
                     let val = opt.value().attr("value").unwrap_or(&text).to_owned();
@@ -122,6 +124,8 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
                 no_validate:el.value().attr("formnovalidate").is_some(),
             });
         }
+        // AUDIT: omit oversized forms instead of submitting incomplete fields.
+        if over_budget || document.select(&control_sel).take(4097).count()>4096 {continue;}
         forms.push(Form { action, source: base.to_owned(), no_validate:form.value().attr("novalidate").is_some(), method, enctype, controls });
     }
     forms
@@ -312,5 +316,5 @@ mod audit_tests {
         f.controls[1].selected_values=vec!["b".into(),"a".into()];
         assert_eq!(pairs(&f,None)[1..], [("s".into(),"a".into()),("s".into(),"b".into())]);
     }
-    #[test] fn bounded_controls(){let html=format!("<form>{}</form>","<input name=x>".repeat(100));assert_eq!(parse(&html,"https://example.org/")[0].controls.len(),64);}
+    #[test] fn bounded_controls(){let html=format!("<form>{}</form>","<input name=x>".repeat(100));assert!(parse(&html,"https://example.org/").is_empty());}
 }
