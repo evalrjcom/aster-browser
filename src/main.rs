@@ -510,7 +510,6 @@ fn main() {
                         if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {
                             history.borrow_mut().push(previous);
                         }
-                    });
                     })
                 };
                 let form_height = render_forms(&mut form_panel, page.forms, send);
