@@ -104,10 +104,7 @@ pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, Strin
         return Err("File upload requires a file picker and is not implemented yet".into());
     }
     let fields = pairs(form, submit_index);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
-        .build().map_err(|e| e.to_string())?;
+    let client = crate::http_client()?;
     let mut response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
@@ -121,6 +118,8 @@ pub fn submit(form: &Form, submit_index: Option<usize>) -> Result<(String, Strin
         }
     } else {
         // GET form data replaces the action query.
+        url.set_query(None);
+        // HTML GET forms replace the action query rather than appending to it.
         url.set_query(None);
         url.query_pairs_mut().extend_pairs(fields.iter().map(|(k,v)| (k.as_str(),v.as_str())));
         client.get(url).send()
