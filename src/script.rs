@@ -65,6 +65,8 @@ pub fn run_inline(html: &str, title: &str) -> Result<Option<(String,String)>,Str
     let body=doc.select(&Selector::parse("body").unwrap()).next().ok_or("No document body")?;
     let mut budget=8000;
     let raw=tree(body,0,&mut budget);
+    // AUDIT: limit the serialized DOM transferred to the engine.
+    if raw.to_string().len()>2*1024*1024{return Err("DOM budget exceeded".into());}
     let runtime=Runtime::new().map_err(|e|e.to_string())?;
     runtime.set_memory_limit(32*1024*1024);
     runtime.set_max_stack_size(512*1024);
@@ -79,9 +81,11 @@ pub fn run_inline(html: &str, title: &str) -> Result<Option<(String,String)>,Str
             ctx.eval::<Value,_>(script.as_bytes()).map_err(|e|e.to_string())?;
         }
         let result:String=ctx.eval("__asterResult()").map_err(|e|e.to_string())?;
+        // AUDIT: cap results before parsing or passing them to FLTK.
+        if result.len()>2*1024*1024{return Err("Script result budget exceeded".into());}
         let data:Json=serde_json::from_str(&result).map_err(|e|e.to_string())?;
         if data["dirty"].as_bool()!=Some(true) { return Ok(None); }
-        Ok(Some((data["title"].as_str().unwrap_or(title).to_owned(),data["text"].as_str().unwrap_or("").to_owned())))
+        Ok(Some((data["title"].as_str().unwrap_or(title).chars().take(512).collect::<String>().replace('\0',"\u{fffd}"),data["text"].as_str().unwrap_or("").replace('\0',"\u{fffd}"))))
     })
 }
 
