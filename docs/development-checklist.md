@@ -12,3 +12,7 @@
 | 8. Performance | Partial | Bounded renderer, history, network buffers and cancellation. Pending comparative benchmarks, incremental rendering, profiling and lower-memory history. |
 | 9. Advanced features | Pending | Search aggregation, reader and low-resource modes, privacy profiles, local library, inspector, find, tabs and restoration, engine settings, themes and accessibility improvements. |
 | 10. CI and release | Partial | Locked cross-platform checks, RustSec, GUI smoke and checksum packaging. A v0.2.1 public prerelease requires the verified draft workflow on the release revision. Interactive Windows GUI verification remains open. |
+
+## Renderer measurement
+
+A Linux x64 release-mode fixture rendered a pre-parsed document of 3,000 linked paragraphs against 64 CSS rules. The median of three runs, ten renders per run, was 21.87 ms per render at `b59caf5` and 13.75 ms with the tokenized CSS matcher, a 37% reduction for this fixture. This measures renderer and selector work on a single synthetic document.

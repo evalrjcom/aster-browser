@@ -77,13 +77,26 @@ fn resolve_address(input: &str) -> String {
             return url.to_string();
         }
     }
-    if input.contains("://") {
-        return input.to_string();
+    if input.split_once("://").is_some_and(|(scheme, _)| {
+        scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    }) {
+        return input.to_owned();
     }
-    if !input.contains(char::is_whitespace)
-        && (input.contains('.') || input.starts_with("localhost"))
-    {
-        return format!("https://{input}");
+    if !input.contains(char::is_whitespace) {
+        let candidate = format!("https://{input}");
+        if Url::parse(&candidate).is_ok_and(|url| match url.host() {
+            Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+            Some(url::Host::Domain(domain)) => domain == "localhost" || domain.contains('.'),
+            None => false,
+        }) {
+            return candidate;
+        }
     }
     let mut url = Url::parse("https://lite.duckduckgo.com/lite/").unwrap();
     url.query_pairs_mut().append_pair("q", input);
@@ -95,6 +108,12 @@ fn unwrap_search_redirect(input: &str) -> String {
         let parsed = match Url::parse(&current) {
             Ok(url) => url,
             Err(_) => break,
+        };
+        if !network::safe_url(&parsed) {
+            break;
+        }
+        let safe_target = |target: &Url| {
+            network::safe_url(target) && !(parsed.scheme() == "https" && target.scheme() == "http")
         };
         let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
         let is_ddg = matches!(
@@ -109,18 +128,18 @@ fn unwrap_search_redirect(input: &str) -> String {
         let candidate = if is_ddg && parsed.path().starts_with("/l/") {
             parsed
                 .query_pairs()
-                .find(|(k, _)| k == "uddg")
-                .map(|(_, v)| v.into_owned())
+                .filter(|(k, _)| k == "uddg")
+                .find_map(|(_, v)| Url::parse(&v).ok().filter(safe_target))
         } else if is_google && parsed.path() == "/url" {
             parsed
                 .query_pairs()
-                .find(|(k, _)| k == "q" || k == "url")
-                .map(|(_, v)| v.into_owned())
+                .filter(|(k, _)| k == "q" || k == "url")
+                .find_map(|(_, v)| Url::parse(&v).ok().filter(safe_target))
         } else if is_bing && parsed.path() == "/ck/a" {
             parsed
                 .query_pairs()
-                .find(|(k, _)| k == "u")
-                .and_then(|(_, v)| {
+                .filter(|(k, _)| k == "u")
+                .find_map(|(_, v)| {
                     let encoded = v.strip_prefix("a1")?;
                     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
                         .decode(encoded.trim_end_matches('='))
@@ -130,18 +149,14 @@ fn unwrap_search_redirect(input: &str) -> String {
                                 .decode(encoded.trim_end_matches('='))
                                 .ok()
                         })?;
-                    String::from_utf8(decoded).ok()
+                    Url::parse(std::str::from_utf8(&decoded).ok()?)
+                        .ok()
+                        .filter(safe_target)
                 })
         } else {
             None
         };
-        let Some(candidate) = candidate else { break };
-        let Ok(target) = Url::parse(&candidate) else {
-            break;
-        };
-        if !network::safe_url(&target) {
-            break;
-        }
+        let Some(target) = candidate else { break };
         current = target.to_string();
     }
     current
@@ -1308,6 +1323,34 @@ mod tests {
             "https://example.org/"
         );
     }
+    #[test]
+    fn search_queries_can_contain_urls_and_punctuation() {
+        let query = "how to request https://example.org/?a=1&b=é";
+        let resolved = Url::parse(&resolve_address(query)).unwrap();
+        assert_eq!(resolved.host_str(), Some("lite.duckduckgo.com"));
+        assert_eq!(resolved.query_pairs().next().unwrap().1, query);
+        assert_eq!(
+            resolve_address("[::1]:8080/path"),
+            "https://[::1]:8080/path"
+        );
+        assert_eq!(
+            resolve_address("https://example.org/a b"),
+            "https://example.org/a b"
+        );
+    }
+
+    #[test]
+    fn search_redirect_skips_invalid_candidates_and_keeps_https() {
+        let first =
+            "https://www.google.com/url?q=words&url=https%3A%2F%2Fexample.org%2F%3Fa%3D1%26b%3D2";
+        assert_eq!(
+            unwrap_search_redirect(first),
+            "https://example.org/?a=1&b=2"
+        );
+        let downgrade = "https://www.google.com/url?q=http%3A%2F%2Fexample.org";
+        assert_eq!(unwrap_search_redirect(downgrade), downgrade);
+    }
+
     #[test]
     fn search_prefixes() {
         assert!(
