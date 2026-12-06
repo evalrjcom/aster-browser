@@ -114,21 +114,23 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
             return fetch_page_inner(client, target, 1);
         }
     }
-    let mut title = extract_title(&html).unwrap_or_else(|| final_url.clone());
-    let (mut body,appearance)=render::render(&html);
+    // Parse once; share the same HTML tree across title, renderer, forms, links and JS.
+    let document=Html::parse_document(&html);
+    let mut title = document_title(&document).unwrap_or_else(|| final_url.clone());
+    let (mut body,appearance)=render::render_document(&document);
     // Opt-in only: no external JS, and conservatively respect any declared CSP.
     let experimental=std::env::args().any(|a|a=="--experimental-js");
     let mut js_status="JavaScript off".to_owned();
     if experimental && !has_csp {
-        match script::run_inline(&html,&title) {
+        match script::run_isolated(&document,&title) {
             Ok(Some((t,b))) => { title=t;body=b;js_status="Experimental inline JS".into(); }
             Ok(None) => { js_status="No eligible inline JS".into(); }
             Err(_) => { js_status="Inline JS blocked or failed".into(); }
         }
     }
-    let page_forms=forms::parse(&html,&final_url);
+    let page_forms=forms::parse_document(&document,&final_url);
     let cache_seconds=if experimental || !page_forms.is_empty() || url!=final_url {0}else{cache_seconds};
-    Page { request_id: 0, url: final_url.clone(), title, body, forms: page_forms, links: extract_links(&html, &final_url), appearance, cache_seconds, downloadable:false, status: format!("HTTP {code} · {js_status}") }
+    Page { request_id: 0, url: final_url.clone(), title, body, forms: page_forms, links: document_links(&document, &final_url), appearance, cache_seconds, downloadable:false, status: format!("HTTP {code} · {js_status}") }
 }
 
 fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
@@ -146,10 +148,11 @@ fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: 
     match forms::submit(client, &form, selected) {
         Ok((url, html, status, is_html)) => {
             if !is_html {return Page{request_id:0,url:url.clone(),title:url,body:html,status:format!("HTTP {status} · Text response"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
-            let title = extract_title(&html).unwrap_or_else(|| url.clone());
-            let (body,appearance)=render::render(&html);
-            let forms = forms::parse(&html, &url);
-            Page { request_id: 0, links: extract_links(&html, &url), url, title, body, forms, appearance, cache_seconds:0, downloadable:false, status: format!("HTTP {status} · form submitted") }
+            let document=Html::parse_document(&html);
+            let title = document_title(&document).unwrap_or_else(|| url.clone());
+            let (body,appearance)=render::render_document(&document);
+            let forms = forms::parse_document(&document, &url);
+            Page { request_id: 0, links: document_links(&document, &url), url, title, body, forms, appearance, cache_seconds:0, downloadable:false, status: format!("HTTP {status} · form submitted") }
         }
         Err(message) => Page {
             request_id: 0, url: form.action, title: "Form error".into(), body: message.clone(),
@@ -158,8 +161,9 @@ fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: 
     }
 }
 
-fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
-    let doc = Html::parse_document(html);
+#[cfg(test)]
+fn extract_links(html:&str,base:&str)->Vec<(String,String)>{document_links(&Html::parse_document(html),base)}
+fn document_links(doc:&Html, base:&str)->Vec<(String,String)>{
     let all = Selector::parse("a[href]").unwrap();
     let base = match Url::parse(base) { Ok(u) => u, Err(_) => return Vec::new() };
     // AUDIT: resolve relative anchors against the first valid HTML base URL.
@@ -182,8 +186,9 @@ fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
     links
 }
 
-fn extract_title(html: &str) -> Option<String> {
-    let doc=Html::parse_document(html);
+#[cfg(test)]
+fn extract_title(html:&str)->Option<String>{document_title(&Html::parse_document(html))}
+fn document_title(doc:&Html)->Option<String>{
     let title=doc.select(&Selector::parse("title").ok()?).next()?.text().collect::<String>();
     Some(title.trim().to_owned())
 }
@@ -366,6 +371,7 @@ fn render_forms(
 enum Job { Navigate(String), Submit(forms::Form, Option<usize>), Download(String,std::path::PathBuf) }
 
 fn main() {
+    if std::env::args().any(|arg|arg=="--js-worker"){if script::worker_main().is_err(){std::process::exit(1);}return;}
     let app = app::App::default();
     let mut win = Window::default().with_size(1050, 740).with_label("Aster Browser");
     let mut column = Flex::default_fill().column();

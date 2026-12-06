@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw "Cannot read Cargo metadata" }
           $package = $metadata.packages | Where-Object { $_.name -eq 'aster-browser' } | Select-Object -First 1
           if (-not $package) { throw "Aster Browser package not found" }
@@ -52,13 +52,13 @@ jobs:
         if: steps.plan.outputs.create == 'true'
       - name: Lint
         if: steps.plan.outputs.create == 'true'
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc
       - name: Test
         if: steps.plan.outputs.create == 'true'
-        run: cargo test --target x86_64-pc-windows-msvc
+        run: cargo test --locked --target x86_64-pc-windows-msvc
       - name: Compile Windows executable
         if: steps.plan.outputs.create == 'true'
-        run: cargo build --release --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
       - name: Package and checksum
         if: steps.plan.outputs.create == 'true'
         shell: pwsh

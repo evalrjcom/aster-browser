@@ -58,8 +58,9 @@ fn newline(out: &mut String) {
     while out.ends_with(' ') { out.pop(); }
     if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
 }
-pub fn render(html: &str) -> (String, Appearance) {
-    let doc = Html::parse_document(html);
+#[cfg(test)]
+pub fn render(html:&str)->(String,Appearance){render_document(&Html::parse_document(html))}
+pub fn render_document(doc:&Html)->(String,Appearance){
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else { return (String::new(), Appearance::default()) };
     let mut hidden = HashMap::new();
     let mut rules_left=256usize;

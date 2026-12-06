@@ -43,8 +43,9 @@ fn label(el: &ElementRef<'_>) -> String {
     if !name.is_empty() { return name; }
     attr(el, "id")
 }
-pub fn parse(html: &str, base: &str) -> Vec<Form> {
-    let document = Html::parse_document(html);
+#[cfg(test)]
+pub fn parse(html:&str,base:&str)->Vec<Form>{parse_document(&Html::parse_document(html),base)}
+pub fn parse_document(document:&Html,base:&str)->Vec<Form>{
     let form_sel = Selector::parse("form").unwrap();
     let control_sel = Selector::parse("input,textarea,select,button").unwrap();
     let option_sel = Selector::parse("option").unwrap();
