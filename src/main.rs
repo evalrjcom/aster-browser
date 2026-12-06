@@ -80,6 +80,12 @@ fn normalize_duckduckgo(mut url: Url) -> Url {
     url
 }
 
+fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    // Reuse connections across navigations without sharing mutable UI state.
+    static CLIENT: std::sync::OnceLock<Result<reqwest::blocking::Client, String>> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::blocking::Client::builder().timeout(Duration::from_secs(25)).redirect(reqwest::redirect::Policy::limited(10)).user_agent("AsterBrowser/0.2").build().map_err(|e| e.to_string())).as_ref().map_err(Clone::clone)
+}
+
 fn fetch_page(input: String) -> Page { fetch_page_inner(unwrap_search_redirect(&resolve_address(&input)), 0) }
 
 fn fetch_page_inner(input: String, redirect_depth: u8) -> Page {
@@ -87,13 +93,13 @@ fn fetch_page_inner(input: String, redirect_depth: u8) -> Page {
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new() };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !matches!(parsed.scheme(), "http" | "https") { return error("Only HTTP and HTTPS are supported".into()); }
-    let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(25))
-        .user_agent("AsterBrowser/0.1")
-        .build() {
-            Ok(c) => c, Err(e) => return error(e.to_string())
-        };
+    let client = match http_client() { Ok(c) => c, Err(e) => return error(e) };
     let mut response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
+    // Reject binary downloads rather than interpreting them as HTML.
+    if let Some(kind) = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let mime = kind.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if !mime.starts_with("text/") && mime != "application/xhtml+xml" && mime != "application/json" && mime != "application/xml" { return error(format!("Unsupported content type: {mime}")); }
+    }
     let code = response.status();
     let final_url = response.url().to_string();
     // FIX: reject oversized responses before allocating a page-sized string.
@@ -377,6 +383,7 @@ fn main() {
     let mut display = TextDisplay::default();
     display.set_text_font(Font::Courier);
     display.set_text_size(15);
+    display.wrap_mode(fltk::text::WrapMode::AtBounds, 0);
     display.set_color(Color::White);
     let mut status = Frame::default().with_label("Ready");
     status.set_align(Align::Left | Align::Inside);
@@ -406,7 +413,7 @@ fn main() {
         move |input: String| {
             // FIX: history records the previous displayed page, not the requested input.
             let previous = current_url.borrow().clone();
-            if !previous.is_empty() && previous != input { history.borrow_mut().push(previous); }
+            if !previous.is_empty() && previous != input { { let mut h = history.borrow_mut(); if h.last() != Some(&previous) { h.push(previous); } if h.len() > 100 { h.remove(0); } } }
             let request_id = request_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let tx = tx.clone();
             let wake = wake_tx.clone();
