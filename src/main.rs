@@ -2,6 +2,8 @@ mod forms;
 mod network;
 mod render;
 mod script;
+#[cfg(test)]
+mod integration_tests;
 use base64::Engine as _;
 use fltk::{
     app, browser::HoldBrowser, button::{Button, CheckButton}, menu::Choice, enums::{Align, CallbackTrigger, Color, Font},
@@ -253,7 +255,7 @@ fn render_forms(
                         widget.set_callback(move |w| {let mut form=state.borrow_mut();let values=&mut form.controls[index].selected_values;values.retain(|v|v!=&value);if w.value(){values.push(value.clone());}});
                         y+=34;
                     }
-                    y-=34;
+                    if !control.options.is_empty() { y-=34; }
                 }
                 "select" => {
                     let mut widget = Choice::new(wx, y, ww, 28, None);
@@ -509,27 +511,8 @@ fn main() {
                     Rc::new(move |form, selected| {
                         // Reject submissions from a page superseded by another request.
                         if counter.load(Ordering::SeqCst) != page_id { return; }
-                        for c in &form.controls {
-                            if c.disabled || !c.required { continue; }
-                            let valid = match c.kind.as_str() {
-                                "hidden" | "submit" => true,
-                                "checkbox" => c.checked,
-                                "file" => c.file.is_some(),
-                                "select" if c.multiple => !c.selected_values.is_empty(),
-                                "radio" => form.controls.iter().any(|r| !r.disabled && r.kind == "radio" && r.name == c.name && r.checked),
-                                _ => !c.value.is_empty(),
-                            };
-                            if !valid {
-                                let mut status = status.clone();
-                                status.set_label(&format!("{} is required", c.label));
-                                return;
-                            }
-                        }
-                        if form.controls.iter().any(|c| c.kind == "password" && !c.disabled && !c.value.is_empty())
-                            && !form.action.starts_with("https://") {
-                            let mut status = status.clone();
-                            status.set_label("Password submission requires HTTPS");
-                            return;
+                        if let Err(error)=forms::validate(&form,selected) {
+                            let mut status=status.clone();status.set_label(&error);return;
                         }
                         let previous = current_url.borrow().clone();
                         if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {

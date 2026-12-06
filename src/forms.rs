@@ -17,11 +17,16 @@ pub struct Control {
     pub selected_values: Vec<String>,
     pub file: Option<std::path::PathBuf>,
     pub readonly: bool,
+    pub action_override: Option<String>,
+    pub method_override: Option<String>,
+    pub enctype_override: Option<String>,
+    pub no_validate: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Form {
     pub action: String,
     pub source: String,
+    pub no_validate: bool,
     pub method: String,
     pub enctype: String,
     pub controls: Vec<Control>,
@@ -49,12 +54,20 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
         let base_url = Url::parse(base).ok();
         let base_selector=Selector::parse("base[href]").unwrap();
         let document_base=document.select(&base_selector).next().and_then(|e|base_url.as_ref()?.join(e.value().attr("href")?).ok());
-        let action = if action_attr.is_empty() { base_url.clone() } else { document_base.or(base_url).and_then(|u| u.join(&action_attr).ok()) }
-            .map(|u| u.to_string()).unwrap_or_else(|| base.to_owned());
+        let effective_base=document_base.or(base_url.clone());
+        let action = if action_attr.is_empty() { base_url.clone() } else { effective_base.as_ref().and_then(|u| u.join(&action_attr).ok()) }
+            .map(|u| u.to_string()).unwrap_or_default();
         let method = if attr(&form, "method").eq_ignore_ascii_case("post") { "POST" } else { "GET" }.to_string();
         let enctype = { let e = attr(&form, "enctype").to_ascii_lowercase(); if e.is_empty() { "application/x-www-form-urlencoded".to_string() } else { e } };
         let mut controls = Vec::new();
-        for el in form.select(&control_sel) {
+        // HTML associates controls with their explicit form owner or nearest enclosing form.
+        for el in document.select(&control_sel) {
+            let owns=if let Some(owner)=el.value().attr("form") {
+                form.value().attr("id").is_some_and(|id|id==owner)
+            } else {
+                el.ancestors().filter_map(ElementRef::wrap).find(|p|p.value().name()=="form").is_some_and(|p|p.id()==form.id())
+            };
+            if !owns { continue; }
             let tag = el.value().name();
             let kind = if tag == "input" {
                 let t = attr(&el, "type").to_ascii_lowercase();
@@ -85,18 +98,29 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
             if kind == "checkbox" || kind == "radio" {
                 value = el.value().attr("value").unwrap_or("on").to_owned();
             }
-            let caption=if tag=="button" { el.text().collect::<String>().trim().to_owned() } else { label(&el) };
+            let caption=if tag=="button" { el.text().collect::<String>().trim().to_owned() } else {
+                let id=attr(&el,"id");
+                let labels=Selector::parse("label[for]").unwrap();
+                let linked=if id.is_empty(){None}else{document.select(&labels).find(|l|l.value().attr("for")==Some(id.as_str()))};
+                linked.map(|l|l.text().collect::<String>().trim().to_owned()).filter(|s|!s.is_empty()).unwrap_or_else(||label(&el))
+            };
+            // Disabled fieldset descendants are conservatively excluded (first-legend exception pending).
+            let disabled=el.value().attr("disabled").is_some() || el.ancestors().filter_map(ElementRef::wrap).any(|p|p.value().name()=="fieldset"&&p.value().attr("disabled").is_some());
             controls.push(Control {
                 name: attr(&el, "name"),
                 label: caption,
                 kind, value, options,
                 checked: el.value().attr("checked").is_some(),
-                disabled: el.value().attr("disabled").is_some(),
+                disabled,
                 required: el.value().attr("required").is_some(),
                 multiple, selected_values, file: None, readonly: el.value().attr("readonly").is_some(),
+                action_override:el.value().attr("formaction").map(|v|if v.is_empty(){base.to_owned()}else{effective_base.as_ref().and_then(|u|u.join(v).ok()).map(|u|u.to_string()).unwrap_or_default()}),
+                method_override:el.value().attr("formmethod").map(|v|if v.eq_ignore_ascii_case("post"){"POST".into()}else{"GET".into()}),
+                enctype_override:el.value().attr("formenctype").map(str::to_ascii_lowercase),
+                no_validate:el.value().attr("formnovalidate").is_some(),
             });
         }
-        forms.push(Form { action, source: base.to_owned(), method, enctype, controls });
+        forms.push(Form { action, source: base.to_owned(), no_validate:form.value().attr("novalidate").is_some(), method, enctype, controls });
     }
     forms
 }
@@ -117,6 +141,40 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
     }
     result
 }
+pub fn effective(form: &Form, selected: Option<usize>) -> Form {
+    let mut f=form.clone();
+    if let Some(c)=selected.and_then(|i|form.controls.get(i)).filter(|c|!c.disabled&&c.kind=="submit") {
+        if let Some(v)=&c.action_override { f.action=v.clone(); }
+        if let Some(v)=&c.method_override { f.method=v.clone(); }
+        if let Some(v)=&c.enctype_override { f.enctype=v.clone(); }
+        f.no_validate |= c.no_validate;
+    }
+    f
+}
+pub fn validate(form:&Form, selected:Option<usize>)->Result<(),String>{
+    let f=effective(form,selected);
+    if f.no_validate{return Ok(());}
+    for c in &f.controls {
+        if c.disabled||c.readonly||matches!(c.kind.as_str(),"hidden"|"submit"|"reset"|"button"){continue;}
+        let present=match c.kind.as_str(){
+            "checkbox"=>c.checked,
+            "radio"=>f.controls.iter().any(|r|!r.disabled&&r.kind=="radio"&&r.name==c.name&&r.checked),
+            "select" if c.multiple=>!c.selected_values.is_empty(),
+            "file"=>c.file.is_some(),
+            _=>!c.value.is_empty(),
+        };
+        if c.required&&!present{return Err(format!("{} is required",c.label));}
+        if !present {continue;}
+        let valid=match c.kind.as_str(){
+            "email"=>c.value.split('@').count()==2&&!c.value.starts_with('@')&&!c.value.ends_with('@')&&!c.value.contains(char::is_whitespace),
+            "url"=>Url::parse(&c.value).is_ok(),
+            "number"|"range"=>c.value.parse::<f64>().is_ok_and(f64::is_finite),
+            _=>true,
+        };
+        if !valid{return Err(format!("{} has an invalid value",c.label));}
+    }
+    Ok(())
+}
 // Enforce credential policy at the network boundary, not only in the GUI.
 fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
     let password = form.controls.iter().any(|c| c.kind == "password" && !c.disabled && !c.name.is_empty() && !c.value.is_empty());
@@ -126,6 +184,9 @@ fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
     Ok(())
 }
 pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
+    validate(form,submit_index)?;
+    let effective_form=effective(form,submit_index);
+    let form=&effective_form;
     let mut url = Url::parse(&form.action).map_err(|e| e.to_string())?;
     if !crate::network::safe_url(&url) { return Err("Only HTTP(S) form actions are allowed".into()); }
     let uploads:Vec<_>=form.controls.iter().filter(|c| c.kind=="file" && !c.disabled && !c.name.is_empty()).filter_map(|c|c.file.as_ref().map(|p|(&c.name,p))).collect();
@@ -230,5 +291,18 @@ mod additional_tests {
     #[test] fn cross_origin_password_rejected() {
         let f=parse("<form method=post action='https://other.org/'><input type=password name=p value=test></form>","https://example.org/").remove(0);
         assert!(validate_credentials(&f,&Url::parse(&f.action).unwrap()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    #[test] fn owner_overrides_and_validation() {
+        let html="<form id='f'><input name='email' type=email required value='bad'><button formaction='/other' formmethod='post' formnovalidate>Send</button></form><input form=f name=external value=yes>";
+        let f=parse(html,"https://example.org/").remove(0);
+        assert_eq!(f.controls.len(),3);
+        assert!(validate(&f,None).is_err());assert!(validate(&f,Some(1)).is_ok());
+        assert_eq!(effective(&f,Some(1)).action,"https://example.org/other");
+        assert_eq!(effective(&f,Some(1)).method,"POST");
     }
 }
