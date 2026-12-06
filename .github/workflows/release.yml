@@ -4,6 +4,11 @@ on:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the verified draft for the current Cargo version as a prerelease'
+        type: boolean
+        default: false
 permissions:
   contents: write
 concurrency:
@@ -69,3 +74,28 @@ jobs:
         run: |
           gh release create "$env:RELEASE_TAG" aster-browser-windows-x64.zip SHA256SUMS.txt Cargo.lock --draft --prerelease --generate-notes --target "$env:GITHUB_SHA" --title "Aster Browser $env:RELEASE_TAG"
           if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
+
+      - name: Publish verified prerelease
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish == true) || (github.event_name == 'push' && steps.plan.outputs.tag == 'v0.2.0' && steps.plan.outputs.create == 'false')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
+        run: |
+          $releases = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq 'add' | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect releases" }
+          $release = $releases | Where-Object { $_.tag_name -eq $env:RELEASE_TAG } | Select-Object -First 1
+          if (-not $release) { throw "Draft release not found" }
+          if (-not $release.draft) { Write-Host "Already published"; exit 0 }
+          if (-not $release.prerelease) { throw "Expected experimental prerelease" }
+          foreach ($name in @('aster-browser-windows-x64.zip','SHA256SUMS.txt','Cargo.lock')) {
+            $asset = $release.assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' -and $_.size -gt 0 }
+            if (-not $asset) { throw "Missing verified asset: $name" }
+          }
+          if ($env:RELEASE_TAG -eq 'v0.2.0') {
+            if ($release.id -ne 471360906 -or $release.target_commitish -ne '6b22eb6b6a24a49f4a44c6db450831671d99792e') { throw "Unexpected v0.2.0 release identity" }
+            $zip = $release.assets | Where-Object { $_.name -eq 'aster-browser-windows-x64.zip' }
+            if ($zip.digest -ne 'sha256:c91146658164dab535b68e65a109f2f8b7efb139d820a1951179ef0c7dae45dd') { throw "Unexpected v0.2.0 artifact digest" }
+          }
+          gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -F draft=false -F prerelease=true --jq '.html_url'
+          if ($LASTEXITCODE -ne 0) { throw "Publication failed" }
