@@ -171,191 +171,32 @@ fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
     links
 }
 
+// Use the HTML5 parser rather than scanning raw markup; entities are decoded by the parser.
 fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let open_end = lower[start..].find('>')? + start + 1;
-    let end = lower[open_end..].find("</title>")? + open_end;
-    Some(decode_entities(html[open_end..end].trim()))
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse("title").ok()?;
+    let title = doc.select(&selector).next()?.text().collect::<String>();
+    Some(title.trim().to_owned())
 }
 
-fn decode_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
-}
-
-// This is a minimal display-oriented extractor, not a standards-compliant HTML parser.
 fn plain_text(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse("body").unwrap();
+    let Some(body) = doc.select(&selector).next() else { return String::new() };
     let mut out = String::new();
-    let mut i = 0;
-    let bytes = html.as_bytes();
-    let mut hidden: Option<String> = None;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if html[i..].starts_with("<!--") {
-                if let Some(n) = html[i + 4..].find("-->") { i += n + 7; continue; }
-                break;
-            }
-            if let Some(n) = html[i..].find('>') {
-                let tag = html[i + 1..i + n].trim().to_ascii_lowercase();
-                let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
-                if hidden.is_none() && matches!(name, "script" | "style" | "head" | "svg") && !tag.starts_with('/') {
-                    hidden = Some(name.to_owned());
-                } else if hidden.as_deref() == Some(name) && tag.starts_with('/') {
-                    hidden = None;
-                } else if hidden.is_none() && matches!(name, "p" | "div" | "br" | "h1" | "h2" | "h3" | "li" | "section" | "article" | "tr") {
-                    if !out.ends_with('\n') { out.push('\n'); }
-                }
-                i += n + 1;
-                continue;
+    for node in body.descendants() {
+        if let Some(element) = node.value().as_element() {
+            if matches!(element.name(), "p" | "div" | "br" | "h1" | "h2" | "h3" | "li" | "tr" | "article" | "section") && !out.ends_with('\n') {
+                out.push('\n');
             }
         }
-        let next = html[i..].find('<').map(|n| i + n).unwrap_or(html.len());
-        if next == i { i += 1; continue; }
-        if hidden.is_none() {
-            let chunk = decode_entities(&html[i..next]);
-            let cleaned = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !cleaned.is_empty() { out.push_str(&cleaned); out.push(' '); }
+        if let Some(value) = node.value().as_text() {
+            if node.ancestors().any(|a| a.value().as_element().is_some_and(|e| matches!(e.name(), "script" | "style" | "head" | "svg" | "select" | "template"))) { continue; }
+            let text = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() { out.push_str(&text); out.push(' '); }
         }
-        i = next;
     }
-    out.trim().to_string()
-}
-
-// Render editable controls in the document area, not in a toolbar dialog.
-// Widget callbacks update a per-form model; network work stays off the GUI thread.
-fn render_forms(
-    panel: &mut Scroll,
-    forms: Vec<forms::Form>,
-    submit: Rc<dyn Fn(forms::Form, Option<usize>)>,
-) -> i32 {
-    panel.clear();
-    if forms.is_empty() {
-        panel.hide();
-        return 0;
-    }
-    panel.show();
-    panel.begin();
-    let x = panel.x() + 12;
-    let width = (panel.w() - 36).max(120);
-    let label_width = (width / 3).min(180);
-    let mut y = panel.y() + 8;
-    for form in forms {
-        let model = Rc::new(RefCell::new(form));
-        let controls = model.borrow().controls.clone();
-        let has_submit = controls.iter().any(|c| c.kind == "submit" && !c.disabled);
-        let mut radios: Vec<(String, CheckButton)> = Vec::new();
-        for (index, control) in controls.iter().enumerate() {
-            if control.kind == "hidden" { continue; }
-            let label = if control.label.is_empty() { control.kind.as_str() } else { &control.label };
-            if control.kind == "submit" {
-                let caption = if control.value.is_empty() { "Submit" } else { &control.value };
-                let mut button = Button::new(x + label_width, y, 130.min(width - label_width), 28, None);
-                button.set_label(caption);
-                if control.disabled { button.deactivate(); }
-                let state = model.clone();
-                let send = submit.clone();
-                button.set_callback(move |_| send(state.borrow().clone(), Some(index)));
-                y += 34;
-                continue;
-            }
-            let mut frame = Frame::new(x, y, label_width - 6, 28, None);
-            frame.set_label(label);
-            frame.set_align(Align::Left | Align::Inside | Align::Clip);
-            let wx = x + label_width;
-            let ww = width - label_width;
-            let state = model.clone();
-            match control.kind.as_str() {
-                "checkbox" | "radio" => {
-                    let mut widget = CheckButton::new(wx, y, ww, 28, None);
-                    widget.set_value(control.checked);
-                    if control.disabled { widget.deactivate(); }
-                    if control.kind == "radio" {
-                        radios.push((control.name.clone(), widget.clone()));
-                    } else {
-                        widget.set_callback(move |w| state.borrow_mut().controls[index].checked = w.value());
-                    }
-                }
-                "select" => {
-                    let mut widget = Choice::new(wx, y, ww, 28, None);
-                    for (_, label) in &control.options {
-                        // add_choice interprets separators, so escape menu metacharacters.
-                        widget.add_choice(&label.replace('\\', "\\\\").replace('|', "\\|").replace('/', "\\/").replace('&', "&&"));
-                    }
-                    if let Some(i) = control.options.iter().position(|(value, _)| value == &control.value) {
-                        widget.set_value(i as i32);
-                    }
-                    if control.disabled { widget.deactivate(); }
-                    widget.set_callback(move |w| {
-                        let mut form = state.borrow_mut();
-                        let c = &mut form.controls[index];
-                        if let Some((value, _)) = c.options.get(w.value().max(0) as usize) {
-                            c.value = value.clone();
-                        }
-                    });
-                }
-                "password" => {
-                    let mut widget = SecretInput::new(wx, y, ww, 28, None);
-                    widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
-                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
-                }
-                "textarea" => {
-                    let mut widget = MultilineInput::new(wx, y, ww, 64, None);
-                    widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
-                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
-                    y += 36;
-                }
-                "file" => {
-                    let mut unavailable = Frame::new(wx, y, ww, 28, None);
-                    unavailable.set_label("File upload not supported");
-                }
-                _ => {
-                    let mut widget = Input::new(wx, y, ww, 28, None);
-                    widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
-                    widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
-                }
-            }
-            y += 34;
-        }
-        // Keep radio state synchronized across all widgets in the same named group.
-        let radio_indices: Vec<_> = controls.iter().enumerate()
-            .filter(|(_, c)| c.kind == "radio").map(|(i, _)| i).collect();
-        for (position, (_, widget)) in radios.iter().enumerate() {
-            let mut widget = widget.clone();
-            let peers = radios.clone();
-            let indices = radio_indices.clone();
-            let state = model.clone();
-            widget.set_callback(move |w| {
-                let index = indices[position];
-                let mut form = state.borrow_mut();
-                let name = form.controls[index].name.clone();
-                for (p, (group, peer)) in peers.iter().enumerate() {
-                    if p == position || (!name.is_empty() && group == &name) {
-                        let checked = p == position;
-                        form.controls[indices[p]].checked = checked;
-                        let mut peer = peer.clone();
-                        peer.set_value(checked);
-                    }
-                }
-                w.set_value(true);
-            });
-        }
-        if !has_submit {
-            let mut button = Button::new(x + label_width, y, 130.min(width - label_width), 28, "Submit");
-            let send = submit.clone();
-            button.set_callback(move |_| send(model.borrow().clone(), None));
-            y += 34;
-        }
-        y += 8;
-    }
-    panel.end();
-    (y - panel.y() + 8).min(240)
+    out.trim().to_owned()
 }
 
 fn main() {
@@ -563,6 +404,7 @@ mod tests {
         assert!(resolve_address("google: hello").contains("google.com/search?q=hello"));
         assert!(resolve_address("hello world").contains("lite.duckduckgo.com/lite/?q=hello+world"));
     }
+    #[test] fn malformed_html() { assert!(plain_text("<p>Hello &amp; world<p>Next").contains("Hello & world")); }
     #[test] fn title() { assert_eq!(extract_title("<title>Hi &amp; bye</title>").as_deref(), Some("Hi & bye")); }
     #[test] fn links() { assert_eq!(extract_links("<a href=\"/docs\">Docs</a>", "https://example.org/")[0].1, "https://example.org/docs"); }
     #[test] fn text() { assert!(!plain_text("<head><title>secret</title></head><p>Hello</p><script>evil()</script>").contains("evil")); }
