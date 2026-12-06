@@ -1,4 +1,5 @@
 //! Compact HTML and CSS rendering for the native text view.
+use crate::css::{self, Cascade, Property, Value};
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashMap;
 use std::{ops::Range, sync::Arc};
@@ -11,157 +12,29 @@ pub struct Appearance {
     pub size: Option<i32>,
 }
 
-// Supported selector subset: type, universal, ID, class, and simple combinators.
-// Skip selectors with attributes, pseudo-classes, escapes, and nesting rather than
-// assigning them incorrect specificity. Each comma-separated selector is ranked separately.
-fn specificity(selector: &str) -> Option<(u32, u32, u32)> {
-    if selector.is_empty()
-        || !selector
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.#* >+~\t\r\n".contains(&b))
-    {
-        return None;
-    }
-    let (mut ids, mut classes, mut types) = (0u32, 0u32, 0u32);
-    let mut start = true;
-    for b in selector.bytes() {
-        match b {
-            b'#' => {
-                ids += 1;
-                start = false;
-            }
-            b'.' => {
-                classes += 1;
-                start = false;
-            }
-            b'*' => {
-                start = false;
-            }
-            b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'+' | b'~' => start = true,
-            _ => {
-                if start {
-                    types += 1;
-                    start = false;
-                }
-            }
-        }
-    }
-    Some((ids, classes, types))
-}
-type Rank = (bool, bool, u32, u32, u32, usize);
-#[derive(Clone, Default)]
-struct Cascade {
-    values: HashMap<String, (Rank, Arc<str>)>,
-}
-impl Cascade {
-    fn add(&mut self, style: &str, inline: bool, specificity: (u32, u32, u32), order: usize) {
-        for (key, value) in style.split(';').filter_map(|s| s.split_once(':')) {
-            let key = key.trim().to_ascii_lowercase();
-            let value = value.trim();
-            let (value, important) = if let Some((v, flag)) = value.rsplit_once('!') {
-                if flag.trim().eq_ignore_ascii_case("important") {
-                    (v.trim(), true)
-                } else {
-                    (value, false)
-                }
-            } else {
-                (value, false)
-            };
-            if !matches!(
-                key.as_str(),
-                "color" | "background-color" | "font-size" | "display" | "visibility"
-            ) {
-                continue;
-            }
-            if value.is_empty() || value.len() > 64 {
-                continue;
-            }
-            // Compare importance, inline origin, specificity, then source order.
-            let rank = (
-                important,
-                inline,
-                specificity.0,
-                specificity.1,
-                specificity.2,
-                order,
-            );
-            if self.values.get(&key).is_none_or(|(old, _)| rank >= *old) {
-                self.values.insert(key, (rank, Arc::from(value)));
-            }
-        }
-    }
-    fn merge(&mut self, other: &Self) {
-        for (key, (rank, value)) in &other.values {
-            if self.values.get(key).is_none_or(|(old, _)| rank >= old) {
-                self.values.insert(key.clone(), (*rank, value.clone()));
-            }
-        }
-    }
-    fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(|(_, v)| v.as_ref())
-    }
-}
-fn color(value: &str) -> Option<(u8, u8, u8)> {
-    let v = value.trim().to_ascii_lowercase();
-    match v.as_str() {
-        "black" => Some((0, 0, 0)),
-        "white" => Some((255, 255, 255)),
-        "blue" => Some((0, 0, 255)),
-        "red" => Some((255, 0, 0)),
-        "green" => Some((0, 128, 0)),
-        "gray" | "grey" => Some((128, 128, 128)),
-        _ => {
-            let h = v.strip_prefix('#')?;
-            if !h.is_ascii() {
-                return None;
-            }
-            match h.len() {
-                3 => {
-                    let mut c = h.chars();
-                    Some((
-                        (c.next()?.to_digit(16)? * 17) as u8,
-                        (c.next()?.to_digit(16)? * 17) as u8,
-                        (c.next()?.to_digit(16)? * 17) as u8,
-                    ))
-                }
-                6 => Some((
-                    u8::from_str_radix(&h[0..2], 16).ok()?,
-                    u8::from_str_radix(&h[2..4], 16).ok()?,
-                    u8::from_str_radix(&h[4..6], 16).ok()?,
-                )),
-                _ => None,
-            }
-        }
-    }
-}
-fn font_size(value: &str, parent: i32) -> Option<i32> {
-    let value = value.trim();
-    let n = if let Some(v) = value.strip_suffix("px") {
-        v.trim().parse::<f32>().ok()?
-    } else if let Some(v) = value.strip_suffix("rem") {
-        15.0 * v.trim().parse::<f32>().ok()?
-    } else if let Some(v) = value.strip_suffix("em") {
-        parent as f32 * v.trim().parse::<f32>().ok()?
-    } else {
-        let v = value.strip_suffix('%')?;
-        parent as f32 * v.trim().parse::<f32>().ok()? / 100.0
+fn appearance(style: &Cascade, parent: &Appearance, root_size: i32) -> Appearance {
+    let foreground = match style.get(Property::Color) {
+        Some(Value::Color(rgb)) => Some(rgb),
+        Some(Value::Initial) => Some((0, 0, 0)),
+        _ => parent.foreground,
     };
-    if !n.is_finite() {
-        return None;
-    }
-    Some((n.round() as i32).clamp(10, 28))
-}
-fn appearance(c: &Cascade, parent: &Appearance) -> Appearance {
-    // Only color and font size inherit; background remains transparent unless set.
+    let background = match style.get(Property::Background) {
+        Some(Value::Color(rgb)) => Some(rgb),
+        Some(Value::Inherit) => parent.background,
+        _ => None,
+    };
+    let size = match style.get(Property::FontSize) {
+        Some(Value::Length(length)) => Some(length.pixels(parent.size.unwrap_or(15), root_size)),
+        Some(Value::Initial) => Some(15),
+        _ => parent.size,
+    };
     Appearance {
-        foreground: c.get("color").and_then(color).or(parent.foreground),
-        background: c.get("background-color").and_then(color),
-        size: c
-            .get("font-size")
-            .and_then(|v| font_size(v, parent.size.unwrap_or(15)))
-            .or(parent.size),
+        foreground,
+        background,
+        size,
     }
 }
+
 #[derive(Clone)]
 pub struct Link {
     // FLTK text buffers index UTF-8 bytes.
@@ -246,19 +119,12 @@ impl DocumentText {
             return;
         }
         let style = style_for(element);
-        if style
-            .get("display")
-            .is_some_and(|v| v.eq_ignore_ascii_case("none"))
-        {
+        if style.get(Property::Display) == Some(Value::Visible(false)) {
             return;
         }
-        let visible = match style
-            .get("visibility")
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("hidden" | "collapse") => false,
-            Some("visible") => true,
+        let visible = match style.get(Property::Visibility) {
+            Some(Value::Visible(visible)) => visible,
+            Some(Value::Initial) => true,
             _ => parent.visible,
         };
         // Carry visibility down once per element. A descendant may override visibility,
@@ -390,44 +256,48 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
     let mut candidates_left = 1_000_000usize;
     // Bounded author stylesheet rules, ranked by supported selector specificity.
     for sheet in doc.select(&Selector::parse("style").unwrap()).take(16) {
+        // Apply stylesheets for this screen viewport. Complex media conditions
+        // require viewport-aware style invalidation and are skipped for now.
+        if sheet.value().attr("media").is_some_and(|media| {
+            !media.trim().is_empty()
+                && !media.split(',').any(|term| {
+                    term.trim().eq_ignore_ascii_case("all")
+                        || term.trim().eq_ignore_ascii_case("screen")
+                })
+        }) {
+            continue;
+        }
         let css = sheet.text().collect::<String>();
         if css.len() > 128 * 1024 {
             continue;
         }
-        for rule in css.split('}').take(128) {
-            if rules_left == 0 {
-                break;
-            }
+        for rule in css::rules(&css, rules_left.min(128)) {
             rules_left -= 1;
             order += 1;
-            let Some((selectors, style)) = rule.split_once('{') else {
-                continue;
-            };
-            for raw in selectors.split(',').take(32) {
-                if selectors_left == 0 || matches_left == 0 {
+            for selector in rule.selectors.slice().iter().take(32) {
+                if selectors_left == 0 || matches_left == 0 || candidates_left == 0 {
                     break;
                 }
                 selectors_left -= 1;
-                let raw = raw.trim();
-                if raw.len() > 512 {
-                    continue;
-                }
-                let Some(rank) = specificity(raw) else {
-                    continue;
-                };
-                let Ok(selector) = Selector::parse(raw) else {
-                    continue;
-                };
                 let mut declarations = Cascade::default();
-                declarations.add(style, false, rank, order);
-                if declarations.values.is_empty() {
+                declarations.add(&rule.declarations, false, selector.specificity(), order);
+                if declarations.is_empty() {
                     continue;
                 }
+
+                let mut caches = selectors::matching::SelectorCaches::default();
+                let mut context = css::matching_context(&mut caches);
                 for candidate in doc.root_element().descendants().take(candidates_left) {
                     candidates_left -= 1;
-                    if let Some(element) =
-                        ElementRef::wrap(candidate).filter(|e| selector.matches(e))
-                    {
+                    if let Some(element) = ElementRef::wrap(candidate).filter(|element| {
+                        selectors::matching::matches_selector(
+                            selector,
+                            0,
+                            None,
+                            element,
+                            &mut context,
+                        )
+                    }) {
                         matches_left -= 1;
                         cascades
                             .entry(element.id())
@@ -443,15 +313,23 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
     }
     let style_for = |element: ElementRef<'_>| {
         let mut style = cascades.get(&element.id()).cloned().unwrap_or_default();
-        if let Some(inline) = element.value().attr("style") {
-            style.add(inline, true, (0, 0, 0), usize::MAX);
+        if let Some(inline) = element
+            .value()
+            .attr("style")
+            .filter(|inline| inline.len() <= 16 * 1024)
+        {
+            style.add(&css::inline_declarations(inline), true, 0, usize::MAX);
         }
         style
     };
     let root = doc.root_element();
     let root_style = style_for(root);
-    let root_appearance = appearance(&root_style, &Appearance::default());
-    let mut page_appearance = appearance(&style_for(body), &root_appearance);
+    let root_appearance = appearance(&root_style, &Appearance::default(), 15);
+    let mut page_appearance = appearance(
+        &style_for(body),
+        &root_appearance,
+        root_appearance.size.unwrap_or(15),
+    );
     // The text viewport paints the body background, falling back to the root background.
     page_appearance.background = page_appearance.background.or(root_appearance.background);
     let base = crate::document_base(doc, url);
@@ -459,14 +337,10 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
         remaining: 100_000,
         ..DocumentText::default()
     };
-    if !root_style
-        .get("display")
-        .is_some_and(|v| v.eq_ignore_ascii_case("none"))
+    if root_style.get(Property::Display) != Some(Value::Visible(false))
         && root.value().attr("hidden").is_none()
     {
-        let visible = !root_style.get("visibility").is_some_and(|v| {
-            v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")
-        });
+        let visible = root_style.get(Property::Visibility) != Some(Value::Visible(false));
         rendered.visit(
             body,
             &style_for,
@@ -499,6 +373,23 @@ mod tests {
         assert_eq!(style.foreground, Some((18, 52, 86)));
         assert_eq!(style.size, Some(18));
     }
+    #[test]
+    fn tokenized_rules_recover_and_use_real_selector_specificity() {
+        let html = "<style>/* comment containing } */ [data-item]:first-child { display:/**/ none ! /* valid */ important }
+            #two:is(.keep, #two) { color: blue } #two { color: red }
+            @media screen { p { display: none } } body { color: green; color: invalid } html {font-size: 18px} body {font-size: 1.5rem}</style>
+            <p data-item style='display:block'>Hidden</p><p id=two class=keep>Visible</p>";
+        let (text, appearance) = render(html);
+        assert_eq!(text, "Visible");
+        assert_eq!(appearance.foreground, Some((0, 128, 0)));
+        assert_eq!(appearance.size, Some(27));
+        let (text, _) =
+            render("<style media=print>p { display:none !important }</style><p>Screen</p>");
+        assert_eq!(text, "Screen");
+        let (text, _) = render("<style>:where(#x) { display:block } [id] { display:none } :where(#x) { display:block }</style><p id=x>Hidden</p>");
+        assert!(text.is_empty());
+    }
+
     #[test]
     fn display_none_beats_visible() {
         assert!(

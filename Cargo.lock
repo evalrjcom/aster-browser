@@ -34,12 +34,14 @@ name = "aster-browser"
 version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
+ "cssparser",
  "encoding_rs",
  "fltk",
  "libc",
  "reqwest",
  "rquickjs",
  "scraper",
+ "selectors",
  "serde_json",
  "tokio",
  "url",
