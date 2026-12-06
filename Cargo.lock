@@ -40,6 +40,7 @@ dependencies = [
  "rquickjs",
  "scraper",
  "serde_json",
+ "tokio",
  "url",
 ]
 

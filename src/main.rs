@@ -89,29 +89,28 @@ fn normalize_duckduckgo(mut url: Url) -> Url {
     url
 }
 
-fn fetch_page(client: &reqwest::blocking::Client, input: String) -> Page { fetch_page_inner(client, unwrap_search_redirect(&resolve_address(&input)), 0) }
+fn fetch_page(runtime:&tokio::runtime::Runtime,client:&reqwest::Client,input:String,counter:&AtomicU64,id:u64)->Page{fetch_page_inner(runtime,client,unwrap_search_redirect(&resolve_address(&input)),0,counter,id)}
 
-fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_depth: u8) -> Page {
+fn fetch_page_inner(runtime:&tokio::runtime::Runtime,client:&reqwest::Client,input:String,redirect_depth:u8,counter:&AtomicU64,id:u64)->Page{
     let url = unwrap_search_redirect(&resolve_address(&input));
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !network::safe_url(&parsed) { return error("Only HTTP and HTTPS are supported".into()); }
-    let response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
-    let code = response.status();
-    let final_url = response.url().to_string();
-    let cache_seconds=network::cache_seconds(&response);
-    let has_csp=response.headers().contains_key("content-security-policy");
-    if !network::text_content(&response) {
+    let response=match network::navigate(runtime,client,parsed,counter,id){Ok(r)=>r,Err(e)=>return error(e)};
+    let code=response.code;
+    let final_url=response.url;
+    let cache_seconds=response.cache_seconds;
+    let has_csp=response.has_csp;
+    let html_document=response.html;
+    let Some(html)=response.text else{
         let mut page=error("Binary resource: use Download to save it".into());
         page.url=final_url;page.downloadable=code.is_success();return page;
-    }
-    let html_document=network::is_html(&response);
-    let html=match network::read_document(response){Ok(text)=>text,Err(e)=>return error(e)};
+    };
     // AUDIT: do not interpret plain text, JSON or unknown content as HTML or JS.
     if !html_document {return Page{request_id:0,url:final_url.clone(),title:final_url,body:html,status:format!("HTTP {code} · Text document"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
-            return fetch_page_inner(client, target, 1);
+            return fetch_page_inner(runtime,client,target,1,counter,id);
         }
     }
     // Parse once; share the same HTML tree across title, renderer, forms, links and JS.
@@ -419,10 +418,12 @@ fn main() {
     let request_counter = std::sync::Arc::new(AtomicU64::new(0));
 
     // One worker and one queued request bound resource use.
-    let client = match network::create_client() {
-        Ok(client) => client,
+    let (client,async_client) = match network::create_clients() {
+        Ok(clients) => clients,
         Err(e) => { fltk::dialog::alert_default(&format!("Network initialization failed: {e}")); return; }
     };
+    // Dedicated worker runtime cancels GET I/O without interrupting an explicitly submitted POST.
+    let runtime=match tokio::runtime::Builder::new_current_thread().enable_all().build(){Ok(rt)=>rt,Err(e)=>{fltk::dialog::alert_default(&format!("Network runtime failed: {e}"));return;}};
     let (jobs, job_rx) = mpsc::sync_channel::<(u64, Job)>(1);
     let worker_tx = tx.clone();
     let worker_wake = wake_tx.clone();
@@ -436,11 +437,11 @@ fn main() {
             let mut page = match job {
                 Job::Navigate(input) => {
                     // AUDIT: default to no page cache because session cookies can change.
-                    if !std::env::args().any(|a|a=="--public-cache") {fetch_page(&client,input)} else {
+                    if !std::env::args().any(|a|a=="--public-cache") {fetch_page(&runtime,&async_client,input,&worker_counter,id)} else {
                     let key=unwrap_search_redirect(&resolve_address(&input));
                     cache.retain(|_,(expires,_)|*expires>std::time::Instant::now());
                     if let Some((_,page))=cache.get(&key) { let mut p=page.clone();p.status.push_str(" · cached");p }
-                    else { let p=fetch_page(&client,input);if p.cache_seconds>0 { if cache.len()>=8 {cache.clear();}cache.insert(key,(std::time::Instant::now()+std::time::Duration::from_secs(p.cache_seconds),p.clone())); } p }
+                    else { let p=fetch_page(&runtime,&async_client,input,&worker_counter,id);if p.cache_seconds>0 { if cache.len()>=8 {cache.clear();}cache.insert(key,(std::time::Instant::now()+std::time::Duration::from_secs(p.cache_seconds),p.clone())); } p }
                     }
                 }
                 Job::Submit(form, selected) => {cache.clear();submit_form(&client, form, selected)},
@@ -458,11 +459,16 @@ fn main() {
         let counter = request_counter.clone();
         let mut status = status.clone();
         Rc::new(RefCell::new(move |job: Job| {
-            let id = counter.load(Ordering::SeqCst) + 1;
+            let previous=counter.load(Ordering::SeqCst);
+            let id=previous+1;
+            // Publish the ID before sending to prevent a worker seeing a stale generation.
+            // On a full queue preserve the active job ID; only accepted jobs supersede it.
+            counter.store(id, Ordering::SeqCst);
             if jobs.try_send((id, job)).is_err() {
+                counter.store(previous, Ordering::SeqCst);
                 status.set_label("Network busy; try again shortly");
                 false
-            } else { counter.store(id, Ordering::SeqCst); status.set_label("Loading…"); true }
+            } else { status.set_label("Loading…"); true }
         }))
     };
     {
