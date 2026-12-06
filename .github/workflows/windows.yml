@@ -8,6 +8,7 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -15,6 +16,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc
+      - name: Formatting diagnostics
+        run: cargo fmt --all -- --check
+        continue-on-error: true
+      - name: Clippy checks
+        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
       - name: Build release executable
         run: cargo build --release --target x86_64-pc-windows-msvc
       - name: Run tests
@@ -24,4 +35,10 @@ jobs:
         with:
           name: aster-browser-windows-x64
           path: target/x86_64-pc-windows-msvc/release/aster-browser.exe
+          if-no-files-found: error
+      - name: Upload dependency lockfile
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock
+          path: Cargo.lock
           if-no-files-found: error
