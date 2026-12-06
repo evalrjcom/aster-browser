@@ -11,6 +11,12 @@ use std::sync::{
 use std::time::Duration;
 use url::Url;
 
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (compatible; AsterBrowser/",
+    env!("CARGO_PKG_VERSION"),
+    ")"
+);
+
 pub fn safe_url(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
@@ -85,7 +91,7 @@ fn blocking_with_jar(jar: Arc<SessionCookies>) -> Result<Client, reqwest::Error>
         .connect_timeout(Duration::from_secs(10))
         .redirect(policy(true))
         .referer(false)
-        .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
+        .user_agent(USER_AGENT)
         .build()
 }
 
@@ -103,7 +109,7 @@ pub fn create_clients(
         .connect_timeout(Duration::from_secs(10))
         .redirect(policy(false))
         .referer(false)
-        .user_agent("Mozilla/5.0 (compatible; AsterBrowser/0.2)")
+        .user_agent(USER_AGENT)
         .build()?;
     Ok((blocking, asynchronous))
 }
@@ -155,26 +161,51 @@ mod tests {
     }
 }
 
-pub fn text_content(response: &reqwest::blocking::Response) -> bool {
-    response
-        .headers()
+fn content_type(headers: &reqwest::header::HeaderMap) -> &str {
+    headers
         .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            let kind = s
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            kind.starts_with("text/")
-                || matches!(
-                    kind.as_str(),
-                    "application/xhtml+xml" | "application/json" | "application/xml"
-                )
-        })
-        .unwrap_or(true)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
 }
+
+fn media_type(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_html_type(mime: &str) -> bool {
+    matches!(mime, "text/html" | "application/xhtml+xml")
+}
+
+fn is_text_type(mime: &str) -> bool {
+    mime.is_empty()
+        || mime.starts_with("text/")
+        || is_html_type(mime)
+        || matches!(mime, "application/json" | "application/xml")
+}
+
+fn is_attachment(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get_all(reqwest::header::CONTENT_DISPOSITION)
+        .iter()
+        .any(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("attachment"))
+        })
+}
+
+pub fn text_content(response: &reqwest::blocking::Response) -> bool {
+    !is_attachment(response.headers())
+        && is_text_type(&media_type(content_type(response.headers())))
+}
+
 // Only cache explicitly public responses, with no query, cookies or Vary header.
 fn cache_seconds(headers: &reqwest::header::HeaderMap, url: &Url, success: bool) -> u64 {
     use reqwest::header::{AGE, CACHE_CONTROL, SET_COOKIE, VARY};
@@ -276,22 +307,7 @@ pub fn download(client: &Client, url: &str, path: &std::path::Path) -> Result<()
 
 // AUDIT: only HTML media types receive a document parser.
 pub fn is_html(response: &reqwest::blocking::Response) -> bool {
-    response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            matches!(
-                s.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "text/html" | "application/xhtml+xml"
-            )
-        })
-        .unwrap_or(false)
+    is_html_type(&media_type(content_type(response.headers())))
 }
 // Bound bytes before decoding; use HTTP charset and BOM rather than UTF-8 alone.
 pub fn read_document(mut response: reqwest::blocking::Response) -> Result<String, String> {
@@ -300,12 +316,7 @@ pub fn read_document(mut response: reqwest::blocking::Response) -> Result<String
     if response.content_length().is_some_and(|n| n > MAX as u64) {
         return Err("Response exceeds 8 MiB safety limit".into());
     }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+    let content_type = content_type(response.headers()).to_owned();
     let mut bytes = Vec::new();
     (&mut response)
         .take(MAX as u64 + 1)
@@ -348,25 +359,10 @@ pub fn navigate(
             let headers = response.headers();
             let cache_seconds = cache_seconds(headers, response.url(), code.is_success());
             let has_csp = headers.contains_key("content-security-policy");
-            let content_type = headers
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_owned();
-            let mime = content_type
-                .split(';')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let html = matches!(mime.as_str(), "text/html" | "application/xhtml+xml");
-            let text_kind = mime.is_empty()
-                || mime.starts_with("text/")
-                || matches!(
-                    mime.as_str(),
-                    "application/xhtml+xml" | "application/json" | "application/xml"
-                );
-            let text = if text_kind {
+            let content_type = content_type(headers).to_owned();
+            let mime = media_type(&content_type);
+            let html = is_html_type(&mime);
+            let text = if !is_attachment(headers) && is_text_type(&mime) {
                 if response.content_length().is_some_and(|n| n > MAX as u64) {
                     return Err("Response exceeds 8 MiB safety limit".into());
                 }
@@ -377,7 +373,13 @@ pub fn navigate(
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                Some(decode_bytes(&bytes, &content_type))
+                // Missing Content-Type never opts into HTML. Identify clearly binary
+                // unlabelled bytes so they can still be saved from the Download button.
+                if mime.is_empty() && !plausibly_text(&bytes) {
+                    None
+                } else {
+                    Some(decode_bytes(&bytes, &content_type))
+                }
             } else {
                 None
             };
@@ -401,6 +403,16 @@ pub fn navigate(
         task.await.map_err(|e| e.to_string())?
     })
 }
+fn plausibly_text(bytes: &[u8]) -> bool {
+    if encoding_rs::Encoding::for_bom(bytes).is_some() {
+        return true;
+    }
+    !bytes
+        .iter()
+        .any(|&byte| matches!(byte, 0x00..=0x08 | 0x0e..=0x1a | 0x1c..=0x1f))
+        && std::str::from_utf8(bytes).is_ok()
+}
+
 fn decode_bytes(bytes: &[u8], content_type: &str) -> String {
     let encoding = content_type.split(';').skip(1).find_map(|p| {
         let (key, value) = p.trim().split_once('=')?;
@@ -421,6 +433,19 @@ fn decode_bytes(bytes: &[u8], content_type: &str) -> String {
 #[cfg(test)]
 mod encoding_tests {
     use super::*;
+    #[test]
+    fn explicit_attachments_and_unknown_binary_content() {
+        use reqwest::header::{HeaderMap, CONTENT_DISPOSITION};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static("Attachment; filename=test.html"),
+        );
+        assert!(is_attachment(&headers));
+        assert!(!plausibly_text(b"%PDF\0"));
+        assert!(plausibly_text("Hello, café".as_bytes()));
+    }
+
     #[test]
     fn declared_charset_and_bom() {
         assert_eq!(

@@ -240,7 +240,7 @@ impl DocumentText {
         let tag = element.value().name();
         if matches!(
             tag,
-            "script" | "style" | "head" | "svg" | "select" | "template" | "textarea"
+            "script" | "style" | "head" | "svg" | "select" | "template" | "textarea" | "button"
         ) || element.value().attr("hidden").is_some()
         {
             return;

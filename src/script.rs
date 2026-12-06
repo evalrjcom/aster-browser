@@ -71,7 +71,8 @@ const BOOTSTRAP: &str = r#"
   Object.defineProperty(document,'title',{get:()=>title,set:v=>{title=String(v);dirty=true;}});
   globalThis.document=document;
   globalThis.window=eventTarget(globalThis);
-  globalThis.__asterReady=()=>{document.readyState="interactive";document.dispatchEvent(new Event("DOMContentLoaded"));document.readyState="complete";globalThis.dispatchEvent(new Event("load"));};
+  globalThis.__asterDOMContentLoaded=()=>{document.readyState="interactive";document.dispatchEvent(new Event("DOMContentLoaded"));};
+  globalThis.__asterLoad=()=>{document.readyState="complete";globalThis.dispatchEvent(new Event("load"));};
   globalThis.__asterResult=()=>JSON.stringify({dirty,title,text:body.textContent});
 })();
 "#;
@@ -142,12 +143,31 @@ fn execute(input: Json) -> Result<Option<(String, String)>, String> {
             .map_err(|e| e.to_string())?;
         ctx.eval::<Value, _>(BOOTSTRAP.as_bytes())
             .map_err(|e| e.to_string())?;
-        for script in scripts {
-            ctx.eval::<Value, _>(script.as_str().ok_or("Invalid script")?.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        ctx.eval::<Value, _>("__asterReady()")
+        Ok::<_, String>(())
+    })?;
+    let mut jobs_left = 10_000;
+    // Script tasks, DOMContentLoaded and load each end in a microtask checkpoint.
+    // Count jobs across the entire document so self-queuing promises cannot starve it.
+    for script in scripts
+        .iter()
+        .map(|value| value.as_str().ok_or("Invalid script"))
+        .chain([Ok("__asterDOMContentLoaded()"), Ok("__asterLoad()")])
+    {
+        let script = script?;
+        context
+            .with(|ctx| ctx.eval::<(), _>(script))
             .map_err(|e| e.to_string())?;
+        while runtime.is_job_pending() {
+            if jobs_left == 0 || Instant::now() >= deadline {
+                return Err("JavaScript microtask budget exceeded".into());
+            }
+            jobs_left -= 1;
+            runtime
+                .execute_pending_job()
+                .map_err(|_| "JavaScript microtask failed")?;
+        }
+    }
+    context.with(|ctx| {
         let result: String = ctx.eval("__asterResult()").map_err(|e| e.to_string())?;
         // AUDIT: cap results before parsing or passing them to FLTK.
         if result.len() > 2 * 1024 * 1024 {
@@ -237,6 +257,9 @@ pub fn run_isolated(doc: &Html, title: &str) -> Result<Option<(String, String)>,
         .map_err(|e| e.to_string())?
 }
 pub fn worker_main() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::worker_sandbox::enter()
+        .map_err(|e| format!("Cannot restrict JavaScript worker: {e}"))?;
     let mut input = Vec::new();
     std::io::stdin()
         .lock()
@@ -277,6 +300,18 @@ mod tests {
         let r=run_inline("<p id=m>Before</p><script>document.addEventListener('DOMContentLoaded',()=>{document.getElementById('m').textContent='Ready'})</script>","Title").unwrap().unwrap();
         assert!(r.1.contains("Ready"));
     }
+    #[test]
+    fn microtasks_run_between_scripts_and_lifecycle_tasks() {
+        let html = "<script>Promise.resolve().then(()=>document.title='Ready');</script>                    <script>if (document.title !== 'Ready') throw Error();                    document.addEventListener('DOMContentLoaded',()=>Promise.resolve().then(()=>document.title='Interactive'));                    window.addEventListener('load',()=>document.title+=' loaded');</script>";
+        let (title, _) = run_inline(html, "Original").unwrap().unwrap();
+        assert_eq!(title, "Interactive loaded");
+    }
+    #[test]
+    fn self_queuing_microtasks_are_bounded() {
+        let html = "<script>function next(){Promise.resolve().then(next)} next();</script>";
+        assert!(run_inline(html, "Original").unwrap_err().contains("budget"));
+    }
+
     #[test]
     fn time_limit() {
         assert!(run_inline("<script>while(true){}</script>", "Original").is_err());

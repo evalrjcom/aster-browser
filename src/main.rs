@@ -5,11 +5,13 @@ mod integration_tests;
 mod network;
 mod render;
 mod script;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod worker_sandbox;
 use base64::Engine as _;
 use fltk::{
     app,
     button::{Button, CheckButton},
-    enums::{Align, CallbackTrigger, Color, Event, Font},
+    enums::{Align, CallbackTrigger, Color, Event, Font, Key},
     frame::Frame,
     group::{Flex, Scroll},
     input::{Input, MultilineInput, SecretInput},
@@ -363,6 +365,8 @@ fn document_title(doc: &Html) -> Option<String> {
         .select(&Selector::parse("title").ok()?)
         .next()?
         .text()
+        .flat_map(str::chars)
+        .take(512)
         .collect::<String>();
     Some(title.trim().to_owned())
 }
@@ -371,12 +375,36 @@ fn plain_text(html: &str) -> String {
     render::render(html).0
 }
 
+type FormSubmit = Rc<dyn Fn(forms::Form, Option<usize>)>;
+
+fn bind_form_input<T: InputExt + WidgetBase>(
+    widget: &mut T,
+    state: Rc<RefCell<forms::Form>>,
+    index: usize,
+    default: Option<(FormSubmit, Option<usize>)>,
+) {
+    widget.set_trigger(CallbackTrigger::Changed);
+    let model = state.clone();
+    widget.set_callback(move |w| model.borrow_mut().controls[index].value = w.value());
+    if let Some((submit, selected)) = default {
+        widget.handle(move |w, event| {
+            if event == Event::KeyDown && matches!(app::event_key(), Key::Enter | Key::KPEnter) {
+                state.borrow_mut().controls[index].value = w.value();
+                submit(state.borrow().clone(), selected);
+                return true;
+            }
+            false
+        });
+    }
+}
+
 // Render editable controls in the document area, not in a toolbar dialog.
 // Widget callbacks update a per-form model; network work stays off the GUI thread.
 fn render_forms(
     panel: &mut Scroll,
     forms: Vec<forms::Form>,
-    submit: Rc<dyn Fn(forms::Form, Option<usize>)>,
+    viewport_width: i32,
+    submit: FormSubmit,
 ) -> i32 {
     panel.clear();
     if forms.is_empty() {
@@ -386,7 +414,8 @@ fn render_forms(
     panel.show();
     panel.begin();
     let x = panel.x() + 12;
-    let width = (panel.w() - 36).max(120);
+    // A hidden Scroll may still report zero width until its first Flex layout.
+    let width = (viewport_width - 52).clamp(120, 680);
     let label_width = (width / 3).min(180);
     let mut y = panel.y() + 8;
     for form in forms {
@@ -427,7 +456,38 @@ fn render_forms(
         }
         let model = Rc::new(RefCell::new(form));
         let controls = model.borrow().controls.clone();
-        let has_submit = controls.iter().any(|c| c.kind == "submit" && !c.disabled);
+        let first_submit = controls.iter().position(|c| c.kind == "submit");
+        let default = match first_submit {
+            Some(index) if !controls[index].disabled => Some((submit.clone(), Some(index))),
+            Some(_) => None,
+            None if controls
+                .iter()
+                .filter(|control| {
+                    matches!(
+                        control.kind.as_str(),
+                        "text"
+                            | "search"
+                            | "url"
+                            | "tel"
+                            | "email"
+                            | "password"
+                            | "date"
+                            | "month"
+                            | "week"
+                            | "time"
+                            | "datetime-local"
+                            | "number"
+                    )
+                })
+                .count()
+                <= 1 =>
+            {
+                Some((submit.clone(), None))
+            }
+            None => None,
+        };
+        let mut reset_buttons = Vec::new();
+        let mut reset_widgets: Vec<Box<dyn FnMut()>> = Vec::new();
         let mut radios: Vec<(String, CheckButton)> = Vec::new();
         for (index, control) in controls.iter().enumerate() {
             if control.kind == "hidden" {
@@ -438,6 +498,24 @@ fn render_forms(
             } else {
                 &control.label
             };
+            if control.kind == "reset" {
+                let caption = if !control.value.is_empty() {
+                    &control.value
+                } else if !control.label.is_empty() && control.label != control.name {
+                    &control.label
+                } else {
+                    "Reset"
+                };
+                let mut button =
+                    Button::new(x + label_width, y, 130.min(width - label_width), 28, None);
+                button.set_label(caption);
+                if control.disabled {
+                    button.deactivate();
+                }
+                reset_buttons.push(button);
+                y += 34;
+                continue;
+            }
             if control.kind == "submit" {
                 let caption = if !control.label.is_empty() && control.label != control.name {
                     &control.label
@@ -468,6 +546,9 @@ fn render_forms(
                 "checkbox" | "radio" => {
                     let mut widget = CheckButton::new(wx, y, ww, 28, None);
                     widget.set_value(control.checked);
+                    let mut on_reset = widget.clone();
+                    let initial = control.checked;
+                    reset_widgets.push(Box::new(move || on_reset.set_value(initial)));
                     if control.disabled || control.readonly {
                         widget.deactivate();
                     }
@@ -480,21 +561,23 @@ fn render_forms(
                     }
                 }
                 "select" if control.multiple => {
-                    for (value, label) in &control.options {
+                    for (option_index, (_, label)) in control.options.iter().enumerate() {
                         let mut widget = CheckButton::new(wx, y, ww, 28, None);
                         widget.set_label(label);
-                        widget.set_value(control.selected_values.contains(value));
+                        let initial = control.selected_options.contains(&option_index);
+                        widget.set_value(initial);
+                        let mut on_reset = widget.clone();
+                        reset_widgets.push(Box::new(move || on_reset.set_value(initial)));
                         if control.disabled {
                             widget.deactivate();
                         }
                         let state = state.clone();
-                        let value = value.clone();
                         widget.set_callback(move |w| {
                             let mut form = state.borrow_mut();
-                            let values = &mut form.controls[index].selected_values;
-                            values.retain(|v| v != &value);
+                            let options = &mut form.controls[index].selected_options;
+                            options.retain(|i| *i != option_index);
                             if w.value() {
-                                values.push(value.clone());
+                                options.push(option_index);
                             }
                         });
                         y += 34;
@@ -515,52 +598,59 @@ fn render_forms(
                                 .replace('&', "&&"),
                         );
                     }
-                    if let Some(i) = control
-                        .options
-                        .iter()
-                        .position(|(value, _)| value == &control.value)
-                    {
-                        widget.set_value(i as i32);
-                    }
-                    if control.disabled || control.readonly {
+                    let selected = control.selected_options.first().map_or(-1, |i| *i as i32);
+                    widget.set_value(selected);
+                    let mut on_reset = widget.clone();
+                    reset_widgets.push(Box::new(move || {
+                        on_reset.set_value(selected);
+                    }));
+                    if control.disabled {
                         widget.deactivate();
                     }
                     widget.set_callback(move |w| {
                         let mut form = state.borrow_mut();
                         let c = &mut form.controls[index];
-                        if let Some((value, _)) = usize::try_from(w.value())
-                            .ok()
-                            .and_then(|i| c.options.get(i))
-                        {
-                            c.value = value.clone();
+                        c.selected_options.clear();
+                        if let Ok(i) = usize::try_from(w.value()) {
+                            if i < c.options.len() {
+                                c.selected_options.push(i);
+                            }
                         }
                     });
                 }
                 "password" => {
                     let mut widget = SecretInput::new(wx, y, ww, 28, None);
                     widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled || control.readonly {
+                    widget.set_readonly(control.readonly);
+                    if control.disabled {
                         widget.deactivate();
                     }
-                    widget.set_callback(move |w| {
-                        state.borrow_mut().controls[index].value = w.value()
-                    });
+                    let initial = control.value.clone();
+                    let mut on_reset = widget.clone();
+                    reset_widgets.push(Box::new(move || {
+                        on_reset.set_value(&initial);
+                    }));
+                    bind_form_input(&mut widget, state, index, default.clone());
                 }
                 "textarea" => {
                     let mut widget = MultilineInput::new(wx, y, ww, 64, None);
                     widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled || control.readonly {
+                    widget.set_readonly(control.readonly);
+                    if control.disabled {
                         widget.deactivate();
                     }
-                    widget.set_callback(move |w| {
-                        state.borrow_mut().controls[index].value = w.value()
-                    });
+                    let initial = control.value.clone();
+                    let mut on_reset = widget.clone();
+                    reset_widgets.push(Box::new(move || {
+                        on_reset.set_value(&initial);
+                    }));
+                    bind_form_input(&mut widget, state, index, None);
                     y += 36;
                 }
                 "file" => {
                     let mut choose = Button::new(wx, y, ww, 28, "Choose file…");
+                    let mut on_reset = choose.clone();
+                    reset_widgets.push(Box::new(move || on_reset.set_label("Choose file…")));
                     if control.disabled {
                         choose.deactivate();
                     }
@@ -583,13 +673,16 @@ fn render_forms(
                 _ => {
                     let mut widget = Input::new(wx, y, ww, 28, None);
                     widget.set_value(&control.value);
-                    widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled || control.readonly {
+                    widget.set_readonly(control.readonly);
+                    if control.disabled {
                         widget.deactivate();
                     }
-                    widget.set_callback(move |w| {
-                        state.borrow_mut().controls[index].value = w.value()
-                    });
+                    let initial = control.value.clone();
+                    let mut on_reset = widget.clone();
+                    reset_widgets.push(Box::new(move || {
+                        on_reset.set_value(&initial);
+                    }));
+                    bind_form_input(&mut widget, state, index, default.clone());
                 }
             }
             y += 34;
@@ -621,7 +714,22 @@ fn render_forms(
                 w.set_value(true);
             });
         }
-        if !has_submit {
+        if !reset_buttons.is_empty() {
+            let initial = Rc::new(controls);
+            let widgets = Rc::new(RefCell::new(reset_widgets));
+            for mut button in reset_buttons {
+                let model = model.clone();
+                let initial = initial.clone();
+                let widgets = widgets.clone();
+                button.set_callback(move |_| {
+                    model.borrow_mut().controls.clone_from(&initial);
+                    for reset in widgets.borrow_mut().iter_mut() {
+                        reset();
+                    }
+                });
+            }
+        }
+        if first_submit.is_none() {
             let mut button = Button::new(
                 x + label_width,
                 y,
@@ -690,6 +798,10 @@ fn main() {
         }
         return;
     }
+    let initial_address = std::env::args()
+        .skip(1)
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_else(|| "https://lite.duckduckgo.com/lite/".to_owned());
     let app = app::App::default();
     let mut win = Window::default()
         .with_size(1050, 740)
@@ -711,7 +823,7 @@ fn main() {
     toolbar.fixed(&stop, 60);
     stop.deactivate();
     let mut address = Input::default();
-    address.set_value("https://lite.duckduckgo.com/lite/");
+    address.set_value(&initial_address);
     let mut go = Button::default().with_label("Go");
     toolbar.fixed(&go, 65);
     let mut download = Button::default().with_label("Download");
@@ -1008,7 +1120,7 @@ fn main() {
             false
         });
     }
-    navigate("https://lite.duckduckgo.com/lite/".into());
+    navigate(initial_address);
     while app.wait() {
         if wake_rx.recv().is_some() {
             while let Ok(delivery) = rx.try_recv() {
@@ -1049,7 +1161,7 @@ fn main() {
                     forward.deactivate();
                 }
                 *current_url.borrow_mut() = page.url.clone();
-                let send: Rc<dyn Fn(forms::Form, Option<usize>)> = {
+                let send: FormSubmit = {
                     let enqueue = enqueue.clone();
                     let displayed_id = displayed_id.clone();
                     let activity = activity.clone();
@@ -1081,7 +1193,9 @@ fn main() {
                                 }
                             }
                         }
-                        (enqueue.borrow_mut())(Job::Submit(form, selected));
+                        if activity.get() == Activity::Idle && displayed_id.get() == page_id {
+                            (enqueue.borrow_mut())(Job::Submit(form, selected));
+                        }
                     })
                 };
                 // On DuckDuckGo keep only the primary query form, not repeated filters and pagination.
@@ -1105,7 +1219,7 @@ fn main() {
                     });
                     visible_forms.truncate(4);
                 }
-                let form_height = render_forms(&mut form_panel, visible_forms, send);
+                let form_height = render_forms(&mut form_panel, visible_forms, column.w(), send);
                 column.fixed(&form_panel, form_height);
                 column.recalc();
                 status.set_label(&page.status);

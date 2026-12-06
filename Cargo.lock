@@ -36,6 +36,7 @@ dependencies = [
  "base64 0.22.1",
  "encoding_rs",
  "fltk",
+ "libc",
  "reqwest",
  "rquickjs",
  "scraper",

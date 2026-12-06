@@ -14,7 +14,7 @@ pub struct Control {
     pub disabled: bool,
     pub required: bool,
     pub multiple: bool,
-    pub selected_values: Vec<String>,
+    pub selected_options: Vec<usize>,
     pub file: Option<std::path::PathBuf>,
     pub readonly: bool,
     pub action_override: Option<String>,
@@ -57,18 +57,31 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
     let form_sel = Selector::parse("form").unwrap();
     let control_sel = Selector::parse("input,textarea,select,button").unwrap();
     let option_sel = Selector::parse("option").unwrap();
+    let controls_in_document: Vec<_> = document.select(&control_sel).take(4097).collect();
+    if controls_in_document.len() > 4096 {
+        return Vec::new();
+    }
+    let id_selector = Selector::parse("[id]").unwrap();
+    let mut owners = std::collections::HashMap::new();
+    for element in document.select(&id_selector) {
+        owners
+            .entry(element.value().id().unwrap_or_default())
+            .or_insert(element.id());
+    }
+    let mut labels = std::collections::HashMap::new();
+    for element in document.select(&Selector::parse("label[for]").unwrap()) {
+        if let Some(id) = element.value().attr("for") {
+            labels.entry(id).or_insert(element);
+        }
+    }
+    let base_url = Url::parse(base).ok();
+    let effective_base = crate::document_base(document, base);
     let mut forms = Vec::new();
-    // AUDIT: bound form and control counts to limit native widget allocation.
+    let mut widgets_left = 512;
+    // Budget widgets per document so multiple selects cannot exhaust native resources.
     for form in document.select(&form_sel).take(16) {
         let mut over_budget = false;
         let action_attr = attr(&form, "action");
-        let base_url = Url::parse(base).ok();
-        let base_selector = Selector::parse("base[href]").unwrap();
-        let document_base = document
-            .select(&base_selector)
-            .next()
-            .and_then(|e| base_url.as_ref()?.join(e.value().attr("href")?).ok());
-        let effective_base = document_base.or(base_url.clone());
         let action = if action_attr.is_empty() {
             base_url.clone()
         } else {
@@ -94,9 +107,9 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
         };
         let mut controls = Vec::new();
         // HTML associates controls with their explicit form owner or nearest enclosing form.
-        for el in document.select(&control_sel).take(4097) {
+        for &el in &controls_in_document {
             let owns = if let Some(owner) = el.value().attr("form") {
-                form.value().attr("id").is_some_and(|id| id == owner)
+                !owner.is_empty() && owners.get(owner) == Some(&form.id())
             } else {
                 el.ancestors()
                     .filter_map(ElementRef::wrap)
@@ -120,20 +133,20 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                 }
             } else if tag == "button" {
                 let t = attr(&el, "type").to_ascii_lowercase();
-                if t.is_empty() {
-                    "submit".to_string()
-                } else {
+                if matches!(t.as_str(), "reset" | "button") {
                     t
+                } else {
+                    "submit".to_owned()
                 }
             } else {
                 tag.to_string()
             };
-            if matches!(kind.as_str(), "reset" | "button" | "image") {
+            if matches!(kind.as_str(), "button" | "image") {
                 continue;
             }
             let mut value = attr(&el, "value");
             let mut options = Vec::new();
-            let mut selected_values = Vec::new();
+            let mut selected_options = Vec::new();
             let multiple = matches!(kind.as_str(), "select" | "email")
                 && el.value().attr("multiple").is_some();
             // Never trust a website-supplied file path.
@@ -156,46 +169,64 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                     {
                         continue;
                     }
-                    let text = opt.text().collect::<String>().trim().to_owned();
-                    let val = opt.value().attr("value").unwrap_or(&text).to_owned();
-                    let selected = opt.value().attr("selected").is_some();
-                    if selected || (options.is_empty() && value.is_empty()) {
-                        value = val.clone();
+                    let text = opt.text().collect::<String>();
+                    let val = opt.value().attr("value").unwrap_or(text.trim());
+                    if val.len() > 16 * 1024 {
+                        over_budget = true;
+                        break;
                     }
-                    if selected {
-                        selected_values.push(val.clone());
+                    if opt.value().attr("selected").is_some() {
+                        if !multiple {
+                            selected_options.clear();
+                        }
+                        selected_options.push(options.len());
                     }
-                    options.push((val, text));
+                    options.push((val.to_owned(), text.trim().chars().take(256).collect()));
+                }
+                if !multiple && selected_options.is_empty() && !options.is_empty() {
+                    selected_options.push(0);
                 }
             }
             if kind == "checkbox" || kind == "radio" {
                 value = el.value().attr("value").unwrap_or("on").to_owned();
             }
             let caption = if tag == "button" {
-                el.text().collect::<String>().trim().to_owned()
+                el.text().flat_map(str::chars).take(256).collect::<String>()
             } else {
-                let id = attr(&el, "id");
-                let labels = Selector::parse("label[for]").unwrap();
-                let linked = if id.is_empty() {
-                    None
-                } else {
-                    document
-                        .select(&labels)
-                        .find(|l| l.value().attr("for") == Some(id.as_str()))
-                };
-                linked
-                    .map(|l| l.text().collect::<String>().trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| label(&el))
+                el.value()
+                    .id()
+                    .and_then(|id| labels.get(id))
+                    .map(|label| {
+                        label
+                            .text()
+                            .flat_map(str::chars)
+                            .take(256)
+                            .collect::<String>()
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| label(&el).chars().take(256).collect())
             };
-            // Disabled fieldset descendants are conservatively excluded (first-legend exception pending).
             let disabled = el.value().attr("disabled").is_some()
                 || el.ancestors().filter_map(ElementRef::wrap).any(|p| {
-                    p.value().name() == "fieldset" && p.value().attr("disabled").is_some()
+                    if p.value().name() != "fieldset" || p.value().attr("disabled").is_none() {
+                        return false;
+                    }
+                    // Descendants of this fieldset's first direct legend stay enabled.
+                    let legend = p
+                        .child_elements()
+                        .find(|child| child.value().name() == "legend");
+                    !legend.is_some_and(|legend| {
+                        el.ancestors().any(|ancestor| ancestor.id() == legend.id())
+                    })
                 });
+            let name = attr(&el, "name");
+            if name.len() > 4096 || value.len() > 128 * 1024 {
+                over_budget = true;
+                break;
+            }
             controls.push(Control {
-                name: attr(&el, "name"),
-                label: caption,
+                name,
+                label: caption.trim().to_owned(),
                 kind,
                 value,
                 options,
@@ -203,7 +234,7 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                 disabled,
                 required: el.value().attr("required").is_some(),
                 multiple,
-                selected_values,
+                selected_options,
                 file: None,
                 readonly: el.value().attr("readonly").is_some(),
                 action_override: el.value().attr("formaction").map(|v| {
@@ -228,9 +259,28 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                 no_validate: el.value().attr("formnovalidate").is_some(),
             });
         }
-        // AUDIT: omit oversized forms instead of submitting incomplete fields.
-        if over_budget || document.select(&control_sel).take(4097).count() > 4096 {
+        let widgets: usize = 1 + controls
+            .iter()
+            .map(|control| {
+                if control.kind == "hidden" {
+                    0
+                } else if control.kind == "select" && control.multiple {
+                    1 + control.options.len()
+                } else {
+                    2
+                }
+            })
+            .sum::<usize>();
+        // Omit a form as a unit when its complete controls cannot be represented.
+        if over_budget || widgets > widgets_left {
             continue;
+        }
+        widgets_left -= widgets;
+        let mut checked_groups = std::collections::HashSet::new();
+        for control in controls.iter_mut().rev() {
+            if control.kind == "radio" && control.checked && !control.name.is_empty() {
+                control.checked = checked_groups.insert(control.name.as_str());
+            }
         }
         forms.push(Form {
             action,
@@ -260,16 +310,17 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
         if matches!(control.kind.as_str(), "checkbox" | "radio") && !control.checked {
             continue;
         }
-        if control.kind == "select" && control.multiple {
-            // AUDIT: preserve option document order, not click order.
+        if control.kind == "select" {
+            // Select by option position. Equal values can belong to distinct options.
             result.extend(
                 control
                     .options
                     .iter()
-                    .filter(|(v, _)| control.selected_values.contains(v))
-                    .map(|(v, _)| (control.name.clone(), v.clone())),
+                    .enumerate()
+                    .filter(|(index, _)| control.selected_options.contains(index))
+                    .map(|(_, (value, _))| (control.name.clone(), value.clone())),
             );
-        } else if control.kind != "select" || !control.options.is_empty() {
+        } else {
             result.push((control.name.clone(), control.value.clone()));
         }
     }
@@ -308,11 +359,17 @@ pub fn validate(form: &Form, selected: Option<usize>) -> Result<(), String> {
         }
         let present = match c.kind.as_str() {
             "checkbox" => c.checked,
+            "radio" if c.name.is_empty() => c.checked,
             "radio" => f
                 .controls
                 .iter()
                 .any(|r| !r.disabled && r.kind == "radio" && r.name == c.name && r.checked),
-            "select" if c.multiple => !c.selected_values.is_empty(),
+            "select" if c.multiple => !c.selected_options.is_empty(),
+            "select" => c
+                .selected_options
+                .first()
+                .and_then(|i| c.options.get(*i))
+                .is_some_and(|(value, _)| !value.is_empty()),
             "file" => c.file.is_some(),
             _ => !c.value.is_empty(),
         };
@@ -375,6 +432,11 @@ pub fn submit(
     if !crate::network::safe_url(&url) {
         return Err("Only HTTP(S) form actions are allowed".into());
     }
+    if url.scheme() == "http"
+        && Url::parse(&form.source).is_ok_and(|source| source.scheme() == "https")
+    {
+        return Err("An HTTPS page cannot submit a form over HTTP".into());
+    }
     let uploads: Vec<_> = form
         .controls
         .iter()
@@ -392,6 +454,14 @@ pub fn submit(
     }
     validate_credentials(form, &url)?;
     let fields = pairs(form, submit_index);
+    if fields
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum::<usize>()
+        > 2 * 1024 * 1024
+    {
+        return Err("Form fields exceed 2 MiB".into());
+    }
     let response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
@@ -401,7 +471,13 @@ pub fn submit(
             // File picker paths are user-selected; read bounded bytes before submission.
             let mut total = 0usize;
             for (name, path) in uploads {
+                if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+                    return Err("Upload selection is no longer a regular file".into());
+                }
                 let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                    return Err("Upload selection is no longer a regular file".into());
+                }
                 let mut bytes = Vec::new();
                 (&mut file)
                     .take((8 * 1024 * 1024 - total + 1) as u64)
@@ -440,6 +516,9 @@ pub fn submit(
         url.set_query(None);
         url.query_pairs_mut()
             .extend_pairs(fields.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if url.as_str().len() > 8192 {
+            return Err("GET form URL exceeds 8 KiB".into());
+        }
         client.get(url).send()
     }
     .map_err(|e| e.to_string())?;
@@ -563,7 +642,7 @@ mod audit_tests {
     fn multiple_email_and_order() {
         let mut f=parse("<form><input type=email multiple name=e value='a@x.org,b@y.org'><select multiple name=s><option value=a>A</option><option value=b>B</option></select></form>","https://example.org/").remove(0);
         assert!(validate(&f, None).is_ok());
-        f.controls[1].selected_values = vec!["b".into(), "a".into()];
+        f.controls[1].selected_options = vec![1, 0];
         assert_eq!(
             pairs(&f, None)[1..],
             [("s".into(), "a".into()), ("s".into(), "b".into())]
@@ -573,5 +652,49 @@ mod audit_tests {
     fn bounded_controls() {
         let html = format!("<form>{}</form>", "<input name=x>".repeat(100));
         assert!(parse(&html, "https://example.org/").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[test]
+    fn distinct_options_with_equal_values_stay_distinct() {
+        let form = parse("<form><select name=x multiple><option value=a>First<option selected value=a>Second</select><select name=y><option value=b>Default</select></form>", "https://example.org/").remove(0);
+        assert_eq!(form.controls[0].selected_options, vec![1]);
+        assert_eq!(
+            pairs(&form, None),
+            vec![("x".into(), "a".into()), ("y".into(), "b".into())]
+        );
+    }
+
+    #[test]
+    fn fieldset_legend_and_duplicate_owner_ids() {
+        let forms = parse("<div id=duplicate></div><form id=duplicate><fieldset disabled><legend><input name=inside value=yes></legend><input name=disabled></fieldset></form><input form=duplicate name=wrong>", "https://example.org/");
+        assert_eq!(
+            pairs(&forms[0], None),
+            vec![("inside".into(), "yes".into())]
+        );
+    }
+
+    #[test]
+    fn rejects_https_form_downgrade_before_sending() {
+        let form = parse(
+            "<form action='http://127.0.0.1:1/'><input name=x value=y></form>",
+            "https://example.org/",
+        )
+        .remove(0);
+        let client = crate::network::create_client().unwrap();
+        assert_eq!(
+            submit(&client, &form, None).unwrap_err(),
+            "An HTTPS page cannot submit a form over HTTP"
+        );
+    }
+
+    #[test]
+    fn only_last_checked_named_radio_is_successful() {
+        let form = parse("<form><input type=radio name=x value=first checked><input type=radio name=x value=last checked><button type=reset name=reset>Reset</button></form>", "https://example.org/").remove(0);
+        assert_eq!(pairs(&form, Some(2)), vec![("x".into(), "last".into())]);
     }
 }
