@@ -82,10 +82,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          $releases = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq 'add' | ConvertFrom-Json
+          $entries = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | [.tag_name, .id] | @tsv'
           if ($LASTEXITCODE -ne 0) { throw "Cannot inspect releases" }
-          $release = $releases | Where-Object { $_.tag_name -eq $env:RELEASE_TAG } | Select-Object -First 1
-          if (-not $release) { throw "Draft release not found" }
+          $entry = $entries | Where-Object { ($_ -split "`t",2)[0] -eq $env:RELEASE_TAG } | Select-Object -First 1
+          if (-not $entry) { throw "Draft release not found" }
+          $releaseId = ($entry -split "`t",2)[1]
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$releaseId" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or -not $release) { throw "Cannot read draft release" }
           if (-not $release.draft) { Write-Host "Already published"; exit 0 }
           if (-not $release.prerelease) { throw "Expected experimental prerelease" }
           foreach ($name in @('aster-browser-windows-x64.zip','SHA256SUMS.txt','Cargo.lock')) {
