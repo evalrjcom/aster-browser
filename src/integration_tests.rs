@@ -55,3 +55,43 @@ fn submits_post_to_loopback() {
     assert!(req.starts_with("POST / HTTP/1.1"));
     assert!(req.contains("q=rust+%26+fltk&mode=lite"));
 }
+
+
+// A loopback fixture holds a request open until the navigation generation changes.
+#[test]
+fn active_get_is_cancelled() {
+    use std::sync::{Arc,atomic::{AtomicU64,Ordering},mpsc};
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let url=url::Url::parse(&format!("http://{}/",listener.local_addr().unwrap())).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let generation=Arc::new(AtomicU64::new(1));
+    let worker_generation=generation.clone();
+    let (done_tx,done_rx)=mpsc::channel();
+    let server=thread::spawn(move||{
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        let mut socket=loop{
+            match listener.accept(){Ok((socket,_))=>break socket,
+                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&std::time::Instant::now()<deadline=>thread::sleep(Duration::from_millis(10)),
+                Err(e)=>panic!("cancel fixture: {e}")}
+        };
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut request=[0u8;1024];assert!(socket.read(&mut request).unwrap()>0);
+        worker_generation.store(2,Ordering::SeqCst);
+        // Keep the HTTP server waiting; cancellation must not need a response.
+        let _=done_rx.recv_timeout(Duration::from_secs(5));
+    });
+    let (_blocking,client)=network::create_clients().unwrap();
+    let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let result=network::navigate(&runtime,&client,url,&generation,1);
+    let _=done_tx.send(());
+    server.join().unwrap();
+    assert!(matches!(result,Err(message) if message=="Navigation cancelled"));
+}
+#[test]
+fn malformed_html_and_entity_conformance_subset() {
+    let (text,_)=crate::render::render("<!doctype html><p>first<p>Second &amp; third<ul><li>A<li>B</ul><script>not visible</script>");
+    assert!(text.contains("first"));assert!(text.contains("Second & third"));
+    assert!(text.contains("• A"));assert!(text.contains("• B"));assert!(!text.contains("not visible"));
+    let form=forms::parse("<form><input name='x' disabled><input name='a' value='&amp;'><input type=checkbox checked name='ok'></form>","https://example.org/").remove(0);
+    assert_eq!(forms::pairs(&form,None),vec![("a".into(),"&".into()),("ok".into(),"on".into())]);
+}

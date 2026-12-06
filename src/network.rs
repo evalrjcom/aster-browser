@@ -169,3 +169,13 @@ fn decode_bytes(bytes:&[u8],content_type:&str)->String{
     let (decoded,_,_)=encoding.decode(&bytes[skip..]);
     decoded.replace('\0',"\u{fffd}")
 }
+
+#[cfg(test)]
+mod encoding_tests{
+    use super::*;
+    #[test] fn declared_charset_and_bom(){
+        assert_eq!(decode_bytes(&[0x63,0x61,0x66,0xe9],"text/plain; charset=windows-1252"),"café");
+        assert_eq!(decode_bytes(&[0xef,0xbb,0xbf,0x41],"text/plain; charset=windows-1252"),"A");
+        assert_eq!(decode_bytes(b"a\0b","text/plain"),"a\u{fffd}b");
+    }
+}

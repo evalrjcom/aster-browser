@@ -15,3 +15,12 @@ CI: Windows MSVC release build, tests, Clippy and advisory formatting diagnostic
 - Verify the checksum against the uploaded ZIP digest for each future prerelease.
 
 The browser remains experimental; full CSS/DOM compliance, OS-level JS isolation and interactive Windows testing are not complete.
+
+## Engineering improvements
+
+- `Cargo.lock` is committed; all ordinary build, test and release steps use `--locked`.
+- QuickJS runs in a dedicated child of the browser executable, with bounded JSON IPC, an empty environment (except Windows SystemRoot), and a three-second wall-clock deadline. It is not an OS-level privilege sandbox; do not enable experimental JavaScript on untrusted websites.
+- The experimental DOM provides limited lifecycle and custom event dispatch, basic tree mutation and text/title output. Native UI event dispatch and full standards compliance remain incomplete.
+- A single parsed HTML document is shared by the title, text renderer, links, forms and script preparation. CSS cascade supports a bounded subset of simple selectors, specificity, importance and body/root inheritance; graphical layout is still out of scope.
+- Tokio cancels superseded GET network futures. Explicit POSTs and downloads are never silently discarded. Back/Forward restore up to eight in-memory document snapshots without reissuing POST requests; snapshots omit password and local file picker values.
+- Windows and Linux CI build and run tests, including a real subprocess protocol fixture and local HTTP cancellation fixture. RustSec scans the lockfile on relevant changes and on a weekly schedule. Linux binaries require standard desktop libraries.

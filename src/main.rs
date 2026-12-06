@@ -144,20 +144,17 @@ fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
     Some(target.to_string())
 }
 
-fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: Option<usize>) -> Page {
+fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: Option<usize>) -> Result<Page,String> {
     match forms::submit(client, &form, selected) {
         Ok((url, html, status, is_html)) => {
-            if !is_html {return Page{request_id:0,url:url.clone(),title:url,body:html,status:format!("HTTP {status} · Text response"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
+            if !is_html {return Ok(Page{request_id:0,url:url.clone(),title:url,body:html,status:format!("HTTP {status} · Text response"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false});}
             let document=Html::parse_document(&html);
             let title = document_title(&document).unwrap_or_else(|| url.clone());
             let (body,appearance)=render::render_document(&document);
             let forms = forms::parse_document(&document, &url);
-            Page { request_id: 0, links: document_links(&document, &url), url, title, body, forms, appearance, cache_seconds:0, downloadable:false, status: format!("HTTP {status} · form submitted") }
+            Ok(Page { request_id: 0, links: document_links(&document, &url), url, title, body, forms, appearance, cache_seconds:0, downloadable:false, status: format!("HTTP {status} · form submitted") })
         }
-        Err(message) => Page {
-            request_id: 0, url: form.action, title: "Form error".into(), body: message.clone(),
-            status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false
-        }
+        Err(message) => Err(message),
     }
 }
 
@@ -457,7 +454,7 @@ fn main() {
                     else { let p=fetch_page(&runtime,&async_client,input,&worker_counter,id);if p.cache_seconds>0 { if cache.len()>=8 {cache.clear();}cache.insert(key,(std::time::Instant::now()+std::time::Duration::from_secs(p.cache_seconds),p.clone())); } p }
                     }
                 }
-                Job::Submit(form, selected) => {cache.clear();submit_form(&client, form, selected)},
+                Job::Submit(form, selected) => {cache.clear();match submit_form(&client,form,selected){Ok(page)=>page,Err(error)=>{if worker_tx.send(Delivery::Notice(id,format!("Form submission failed: {error}"))).is_err(){break;}worker_wake.send(());continue;}}},
                 Job::Download(url,path) => {
                     let message=match network::download(&client,&url,&path) {Ok(())=>"Download saved".into(),Err(e)=>format!("Download failed: {e}")};
                     if worker_tx.send(Delivery::Notice(id,message)).is_err(){break;}worker_wake.send(());continue;

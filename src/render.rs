@@ -94,6 +94,8 @@ pub fn render_document(doc:&Html)->(String,Appearance){
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else { return (String::new(), Appearance::default()) };
     let mut cascades=HashMap::new();
     let mut rules_left=256usize;
+    let mut selectors_left=256usize;
+    let mut matches_left=100000usize;
     let mut order=0usize;
     // Bounded author stylesheet rules, ranked by supported selector specificity.
     for sheet in doc.select(&Selector::parse("style").unwrap()).take(16){
@@ -103,10 +105,12 @@ pub fn render_document(doc:&Html)->(String,Appearance){
             if rules_left==0{break;}rules_left-=1;order+=1;
             let Some((selectors,style))=rule.split_once('{')else{continue;};
             for raw in selectors.split(',').take(32){
-                let raw=raw.trim();
+                if selectors_left==0||matches_left==0{break;}selectors_left-=1;
+                let raw=raw.trim();if raw.len()>512{continue;}
                 let Some(rank)=specificity(raw)else{continue;};
                 let Ok(selector)=Selector::parse(raw)else{continue;};
-                for element in doc.select(&selector).take(10000){
+                for element in doc.select(&selector).take(matches_left.min(10000)){
+                    matches_left-=1;
                     cascades.entry(element.id()).or_insert_with(Cascade::default).add(style,false,rank,order);
                 }
             }
