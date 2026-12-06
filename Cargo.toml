@@ -1,6 +1,6 @@
 [package]
 name = "aster-browser"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -8,3 +8,7 @@ fltk = { version = "1.5", features = ["fltk-bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2", "gzip", "brotli", "deflate", "charset", "multipart", "cookies"] }
 url = "2.5"
 scraper = "0.23"
+
+rquickjs = "=0.11.0"
+serde_json = "1.0"
+base64 = "0.22"

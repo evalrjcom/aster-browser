@@ -1,5 +1,8 @@
 mod forms;
 mod network;
+mod render;
+mod script;
+use base64::Engine as _;
 use fltk::{
     app, browser::HoldBrowser, button::{Button, CheckButton}, menu::Choice, enums::{Align, CallbackTrigger, Color, Font},
     frame::Frame, group::{Flex, Scroll}, input::{Input, SecretInput, MultilineInput}, prelude::*, text::{TextBuffer, TextDisplay},
@@ -10,7 +13,7 @@ use url::Url;
 use scraper::{Html, Selector};
 
 #[derive(Clone)]
-struct Page { request_id: u64, url: String, title: String, body: String, status: String, forms: Vec<forms::Form>, links: Vec<(String, String)> }
+struct Page { request_id: u64, url: String, title: String, body: String, status: String, forms: Vec<forms::Form>, links: Vec<(String, String)>, appearance: render::Appearance, cache_seconds: u64, downloadable: bool }
 
 // Search prefixes: ddg:, google:, bing:, brave:, yahoo:, ecosia:, startpage:.
 fn resolve_address(input: &str) -> String {
@@ -29,7 +32,7 @@ fn resolve_address(input: &str) -> String {
         };
         if let Some(base) = base {
             let mut url = Url::parse(base).unwrap();
-            url.query_pairs_mut().append_pair("q", query.trim());
+            url.query_pairs_mut().append_pair(if prefix.eq_ignore_ascii_case("yahoo") { "p" } else { "q" }, query.trim());
             return url.to_string();
         }
     }
@@ -54,12 +57,15 @@ fn unwrap_search_redirect(input: &str) -> String {
         } else if is_google && parsed.path() == "/url" {
             parsed.query_pairs().find(|(k, _)| k == "q" || k == "url").map(|(_, v)| v.into_owned())
         } else if is_bing && parsed.path() == "/ck/a" {
-            // Bing uses an encoded redirect token; do not guess or decode unsupported formats.
-            None
+            parsed.query_pairs().find(|(k,_)|k=="u").and_then(|(_,v)| {
+                let encoded=v.strip_prefix("a1")?;
+                let decoded=base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.trim_end_matches('=')).ok().or_else(||base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded.trim_end_matches('=')).ok())?;
+                String::from_utf8(decoded).ok()
+            })
         } else { None };
         let Some(candidate) = candidate else { break };
         let Ok(target) = Url::parse(&candidate) else { break };
-        if !matches!(target.scheme(), "http" | "https") { break; }
+        if !network::safe_url(&target) { break; }
         current = target.to_string();
     }
     current
@@ -85,12 +91,18 @@ fn fetch_page(client: &reqwest::blocking::Client, input: String) -> Page { fetch
 
 fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_depth: u8) -> Page {
     let url = unwrap_search_redirect(&resolve_address(&input));
-    let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new() };
+    let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
-    if !matches!(parsed.scheme(), "http" | "https") { return error("Only HTTP and HTTPS are supported".into()); }
+    if !network::safe_url(&parsed) { return error("Only HTTP and HTTPS are supported".into()); }
     let mut response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
     let code = response.status();
     let final_url = response.url().to_string();
+    let cache_seconds=network::cache_seconds(&response);
+    let has_csp=response.headers().contains_key("content-security-policy");
+    if !network::text_content(&response) {
+        let mut page=error("Binary resource: use Download to save it".into());
+        page.url=final_url;page.downloadable=code.is_success();return page;
+    }
     // FIX: reject oversized responses before allocating a page-sized string.
     if response.content_length().is_some_and(|n| n > 8 * 1024 * 1024) {
         return error("Page exceeds 8 MiB safety limit".into());
@@ -107,9 +119,19 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
             return fetch_page_inner(client, target, 1);
         }
     }
-    let title = extract_title(&html).unwrap_or_else(|| final_url.clone());
-    let body = plain_text(&html);
-    Page { request_id: 0, url: final_url.clone(), title, body, forms: forms::parse(&html, &final_url), links: extract_links(&html, &final_url), status: format!("HTTP {code} · HTML forms available · JavaScript disabled") }
+    let mut title = extract_title(&html).unwrap_or_else(|| final_url.clone());
+    let (mut body,appearance)=render::render(&html);
+    // Opt-in only: no external JS, and conservatively respect any declared CSP.
+    let experimental=std::env::args().any(|a|a=="--experimental-js");
+    let mut js_status="JavaScript off".to_owned();
+    if experimental && !has_csp {
+        match script::run_inline(&html,&title) {
+            Ok(Some((t,b))) => { title=t;body=b;js_status="Experimental inline JS".into(); }
+            Ok(None) => { js_status="No eligible inline JS".into(); }
+            Err(_) => { js_status="Inline JS blocked or failed".into(); }
+        }
+    }
+    Page { request_id: 0, url: final_url.clone(), title, body, forms: forms::parse(&html, &final_url), links: extract_links(&html, &final_url), appearance, cache_seconds: if experimental {0} else {cache_seconds}, downloadable:false, status: format!("HTTP {code} · {js_status}") }
 }
 
 fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
@@ -127,13 +149,13 @@ fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: 
     match forms::submit(client, &form, selected) {
         Ok((url, html, status)) => {
             let title = extract_title(&html).unwrap_or_else(|| url.clone());
-            let body = plain_text(&html);
+            let (body,appearance)=render::render(&html);
             let forms = forms::parse(&html, &url);
-            Page { request_id: 0, links: extract_links(&html, &url), url, title, body, forms, status: format!("HTTP {status} · form submitted") }
+            Page { request_id: 0, links: extract_links(&html, &url), url, title, body, forms, appearance, cache_seconds:0, downloadable:false, status: format!("HTTP {status} · form submitted") }
         }
         Err(message) => Page {
             request_id: 0, url: form.action, title: "Form error".into(), body: message.clone(),
-            status: message, forms: Vec::new(), links: Vec::new()
+            status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false
         }
     }
 }
@@ -161,55 +183,12 @@ fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
 }
 
 fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let open_end = lower[start..].find('>')? + start + 1;
-    let end = lower[open_end..].find("</title>")? + open_end;
-    Some(decode_entities(html[open_end..end].trim()))
+    let doc=Html::parse_document(html);
+    let title=doc.select(&Selector::parse("title").ok()?).next()?.text().collect::<String>();
+    Some(title.trim().to_owned())
 }
-
-fn decode_entities(s: &str) -> String {
-    s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
-}
-
-// This is a minimal display-oriented extractor, not a standards-compliant HTML parser.
-fn plain_text(html: &str) -> String {
-    let mut out = String::new();
-    let mut i = 0;
-    let bytes = html.as_bytes();
-    let mut hidden: Option<String> = None;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if html[i..].starts_with("<!--") {
-                if let Some(n) = html[i + 4..].find("-->") { i += n + 7; continue; }
-                break;
-            }
-            if let Some(n) = html[i..].find('>') {
-                let tag = html[i + 1..i + n].trim().to_ascii_lowercase();
-                let name = tag.trim_start_matches('/').split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
-                if hidden.is_none() && matches!(name, "script" | "style" | "head" | "svg") && !tag.starts_with('/') {
-                    hidden = Some(name.to_owned());
-                } else if hidden.as_deref() == Some(name) && tag.starts_with('/') {
-                    hidden = None;
-                } else if hidden.is_none() && matches!(name, "p" | "div" | "br" | "h1" | "h2" | "h3" | "li" | "section" | "article" | "tr") {
-                    if !out.ends_with('\n') { out.push('\n'); }
-                }
-                i += n + 1;
-                continue;
-            }
-        }
-        let next = html[i..].find('<').map(|n| i + n).unwrap_or(html.len());
-        if next == i { i += 1; continue; }
-        if hidden.is_none() {
-            let chunk = decode_entities(&html[i..next]);
-            let cleaned = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !cleaned.is_empty() { out.push_str(&cleaned); out.push(' '); }
-        }
-        i = next;
-    }
-    out.trim().to_string()
-}
+#[cfg(test)]
+fn plain_text(html: &str) -> String { render::render(html).0 }
 
 // Render editable controls in the document area, not in a toolbar dialog.
 // Widget callbacks update a per-form model; network work stays off the GUI thread.
@@ -238,7 +217,7 @@ fn render_forms(
             if control.kind == "hidden" { continue; }
             let label = if control.label.is_empty() { control.kind.as_str() } else { &control.label };
             if control.kind == "submit" {
-                let caption = if control.value.is_empty() { "Submit" } else { &control.value };
+                let caption = if !control.label.is_empty() && control.label != control.name { &control.label } else if control.value.is_empty() { "Submit" } else { &control.value };
                 let mut button = Button::new(x + label_width, y, 130.min(width - label_width), 28, None);
                 button.set_label(caption);
                 if control.disabled { button.deactivate(); }
@@ -258,12 +237,23 @@ fn render_forms(
                 "checkbox" | "radio" => {
                     let mut widget = CheckButton::new(wx, y, ww, 28, None);
                     widget.set_value(control.checked);
-                    if control.disabled { widget.deactivate(); }
+                    if control.disabled || control.readonly { widget.deactivate(); }
                     if control.kind == "radio" {
                         radios.push((control.name.clone(), widget.clone()));
                     } else {
                         widget.set_callback(move |w| state.borrow_mut().controls[index].checked = w.value());
                     }
+                }
+                "select" if control.multiple => {
+                    for (value,label) in &control.options {
+                        let mut widget=CheckButton::new(wx,y,ww,28,None);
+                        widget.set_label(label);widget.set_value(control.selected_values.contains(value));
+                        if control.disabled {widget.deactivate();}
+                        let state=state.clone();let value=value.clone();
+                        widget.set_callback(move |w| {let mut form=state.borrow_mut();let values=&mut form.controls[index].selected_values;values.retain(|v|v!=&value);if w.value(){values.push(value.clone());}});
+                        y+=34;
+                    }
+                    y-=34;
                 }
                 "select" => {
                     let mut widget = Choice::new(wx, y, ww, 28, None);
@@ -274,7 +264,7 @@ fn render_forms(
                     if let Some(i) = control.options.iter().position(|(value, _)| value == &control.value) {
                         widget.set_value(i as i32);
                     }
-                    if control.disabled { widget.deactivate(); }
+                    if control.disabled || control.readonly { widget.deactivate(); }
                     widget.set_callback(move |w| {
                         let mut form = state.borrow_mut();
                         let c = &mut form.controls[index];
@@ -287,26 +277,35 @@ fn render_forms(
                     let mut widget = SecretInput::new(wx, y, ww, 28, None);
                     widget.set_value(&control.value);
                     widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
+                    if control.disabled || control.readonly { widget.deactivate(); }
                     widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
                 }
                 "textarea" => {
                     let mut widget = MultilineInput::new(wx, y, ww, 64, None);
                     widget.set_value(&control.value);
                     widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
+                    if control.disabled || control.readonly { widget.deactivate(); }
                     widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
                     y += 36;
                 }
                 "file" => {
-                    let mut unavailable = Frame::new(wx, y, ww, 28, None);
-                    unavailable.set_label("File upload not supported");
+                    let mut choose=Button::new(wx,y,ww,28,"Choose file…");
+                    if control.disabled { choose.deactivate(); }
+                    choose.set_callback(move |w| {
+                        let mut picker=fltk::dialog::NativeFileChooser::new(fltk::dialog::NativeFileChooserType::BrowseFile);
+                        picker.show();
+                        let path=picker.filename();
+                        if path.is_file() {
+                            w.set_label(&path.file_name().and_then(|n|n.to_str()).unwrap_or("Selected file"));
+                            state.borrow_mut().controls[index].file=Some(path);
+                        }
+                    });
                 }
                 _ => {
                     let mut widget = Input::new(wx, y, ww, 28, None);
                     widget.set_value(&control.value);
                     widget.set_trigger(CallbackTrigger::Changed);
-                    if control.disabled { widget.deactivate(); }
+                    if control.disabled || control.readonly { widget.deactivate(); }
                     widget.set_callback(move |w| state.borrow_mut().controls[index].value = w.value());
                 }
             }
@@ -344,10 +343,10 @@ fn render_forms(
         y += 8;
     }
     panel.end();
-    (y - panel.y() + 8).min(240)
+    (y - panel.y() + 8).min(160)
 }
 
-enum Job { Navigate(String), Submit(forms::Form, Option<usize>) }
+enum Job { Navigate(String), Submit(forms::Form, Option<usize>), Download(String,std::path::PathBuf) }
 
 fn main() {
     let app = app::App::default();
@@ -362,6 +361,8 @@ fn main() {
     address.set_value("https://lite.duckduckgo.com/lite/");
     let mut go = Button::default().with_label("Go");
     toolbar.fixed(&go, 65);
+    let mut download=Button::default().with_label("Download");
+    toolbar.fixed(&download,90);download.hide();
     toolbar.end();
     column.fixed(&toolbar, 38);
     let mut form_panel = Scroll::default();
@@ -374,6 +375,7 @@ fn main() {
     let mut display = TextDisplay::default();
     display.set_text_font(Font::Courier);
     display.set_text_size(15);
+    display.wrap_mode(fltk::text::WrapMode::AtBounds,0);
     display.set_color(Color::White);
     let mut status = Frame::default().with_label("Ready");
     status.set_align(Align::Left | Align::Inside);
@@ -401,11 +403,24 @@ fn main() {
     let (jobs, job_rx) = mpsc::sync_channel::<(u64, Job)>(1);
     let worker_tx = tx.clone();
     let worker_wake = wake_tx.clone();
+    let worker_counter=request_counter.clone();
     thread::spawn(move || {
+        let mut cache=std::collections::HashMap::<String,(std::time::Instant,Page)>::new();
         while let Ok((id, job)) = job_rx.recv() {
+            // Superseded queued requests are skipped. An active request still has a bounded timeout.
+            if id < worker_counter.load(Ordering::SeqCst) { continue; }
             let mut page = match job {
-                Job::Navigate(input) => fetch_page(&client, input),
-                Job::Submit(form, selected) => submit_form(&client, form, selected),
+                Job::Navigate(input) => {
+                    let key=unwrap_search_redirect(&resolve_address(&input));
+                    cache.retain(|_,(expires,_)|*expires>std::time::Instant::now());
+                    if let Some((_,page))=cache.get(&key) { let mut p=page.clone();p.status.push_str(" · cached");p }
+                    else { let p=fetch_page(&client,input);if p.cache_seconds>0 { if cache.len()>=8 {cache.clear();}cache.insert(key,(std::time::Instant::now()+std::time::Duration::from_secs(p.cache_seconds),p.clone())); } p }
+                }
+                Job::Submit(form, selected) => {cache.clear();submit_form(&client, form, selected)},
+                Job::Download(url,path) => {
+                    let message=match network::download(&client,&url,&path) {Ok(())=>"Download saved".into(),Err(e)=>format!("Download failed: {e}")};
+                    Page {request_id:0,url,title:"Download".into(),body:message.clone(),status:message,forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:true}
+                }
             };
             page.request_id = id;
             if worker_tx.send(page).is_err() { break; }
@@ -423,6 +438,14 @@ fn main() {
             } else { counter.store(id, Ordering::SeqCst); status.set_label("Loading…"); true }
         }))
     };
+    {
+        let enqueue=enqueue.clone();let current_url=current_url.clone();
+        download.set_callback(move |_| {
+            let mut picker=fltk::dialog::NativeFileChooser::new(fltk::dialog::NativeFileChooserType::BrowseSaveFile);
+            picker.show();let path=picker.filename();
+            if !path.as_os_str().is_empty() { (enqueue.borrow_mut())(Job::Download(current_url.borrow().clone(),path)); }
+        });
+    }
     let link_targets = Rc::new(RefCell::new(Vec::<String>::new()));
     let navigate = {
         let enqueue = enqueue.clone();
@@ -431,7 +454,7 @@ fn main() {
         move |input: String| {
             let previous = current_url.borrow().clone();
             if (enqueue.borrow_mut())(Job::Navigate(input.clone())) && !previous.is_empty() && previous != input {
-                history.borrow_mut().push(previous);
+                { let mut h=history.borrow_mut();if h.last()!=Some(&previous){h.push(previous);}if h.len()>100{h.remove(0);} }
             }
         }
     };
@@ -491,6 +514,8 @@ fn main() {
                             let valid = match c.kind.as_str() {
                                 "hidden" | "submit" => true,
                                 "checkbox" => c.checked,
+                                "file" => c.file.is_some(),
+                                "select" if c.multiple => !c.selected_values.is_empty(),
                                 "radio" => form.controls.iter().any(|r| !r.disabled && r.kind == "radio" && r.name == c.name && r.checked),
                                 _ => !c.value.is_empty(),
                             };
@@ -508,11 +533,17 @@ fn main() {
                         }
                         let previous = current_url.borrow().clone();
                         if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {
-                            history.borrow_mut().push(previous);
+                            { let mut h=history.borrow_mut();if h.last()!=Some(&previous){h.push(previous);}if h.len()>100{h.remove(0);} }
                         }
                     })
                 };
-                let form_height = render_forms(&mut form_panel, page.forms, send);
+                // On DuckDuckGo keep only the primary query form, not repeated filters and pagination.
+                let mut visible_forms=page.forms;
+                if Url::parse(&page.url).ok().and_then(|u|u.host_str().map(str::to_owned)).is_some_and(|h|h=="lite.duckduckgo.com") {
+                    visible_forms.retain(|f|f.controls.iter().any(|c|c.name=="q" && matches!(c.kind.as_str(),"text"|"search")));
+                    visible_forms.truncate(1);
+                }
+                let form_height = render_forms(&mut form_panel, visible_forms, send);
                 column.fixed(&form_panel, form_height);
                 links_view.clear();
                 link_targets.borrow_mut().clear();
@@ -521,11 +552,19 @@ fn main() {
                     link_targets.borrow_mut().push(url.clone());
                 }
                 let list_height = if page.links.is_empty() { 0 } else { (page.links.len().min(8) as i32) * 25 + 8 };
+                if page.links.is_empty(){links_view.hide();}else{links_view.show();}
                 column.fixed(&links_view, list_height);
                 column.recalc();
                 status.set_label(&format!("{} · {} links", page.status, page.links.len()));
                 address.set_value(&page.url);
                 win.set_label(&format!("{} — Aster Browser", page.title));
+                let fg=page.appearance.foreground.unwrap_or((0,0,0));
+                let bg=page.appearance.background.unwrap_or((255,255,255));
+                display.set_text_color(Color::from_rgb(fg.0,fg.1,fg.2));
+                display.set_color(Color::from_rgb(bg.0,bg.1,bg.2));
+                display.set_text_size(page.appearance.size.unwrap_or(15));
+                if page.downloadable {download.show();}else{download.hide();}
+                toolbar.recalc();
                 buffer.set_text(&page.body);
             }
         }
