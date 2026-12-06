@@ -1,4 +1,5 @@
 mod forms;
+mod history;
 mod network;
 mod render;
 mod script;
@@ -368,6 +369,14 @@ fn render_forms(
 }
 
 enum Job { Navigate(String), Submit(forms::Form, Option<usize>), Download(String,std::path::PathBuf) }
+enum Delivery { Loaded(Page), Restored(Page), Notice(u64,String) }
+
+fn history_snapshot(page:&Page)->Page{
+    let mut snapshot=page.clone();
+    // Session history contains document snapshots, not passwords or local upload paths.
+    for form in &mut snapshot.forms{for control in &mut form.controls{if matches!(control.kind.as_str(),"password"|"file"){control.value.clear();control.file=None;}}}
+    snapshot
+}
 
 fn main() {
     if std::env::args().any(|arg|arg=="--js-worker"){if script::worker_main().is_err(){std::process::exit(1);}return;}
@@ -379,6 +388,8 @@ fn main() {
     let mut toolbar = Flex::default().row();
     let mut back = Button::default().with_label("Back");
     toolbar.fixed(&back, 65);
+    let mut forward=Button::default().with_label("Forward");
+    toolbar.fixed(&forward,75);back.deactivate();forward.deactivate();
     let mut address = Input::default();
     address.set_value("https://lite.duckduckgo.com/lite/");
     let mut go = Button::default().with_label("Go");
@@ -411,9 +422,11 @@ fn main() {
     buffer.set_text("Enter a URL and press Go.");
     display.set_buffer(buffer.clone());
 
-    let (tx, rx) = mpsc::channel::<Page>();
+    let (tx, rx) = mpsc::channel::<Delivery>();
     let (wake_tx, wake_rx) = app::channel::<()>();
-    let history = Rc::new(RefCell::new(Vec::<String>::new()));
+    let history=Rc::new(RefCell::new(history::History::<Page>::new(8)));
+    let busy=Rc::new(std::cell::Cell::new(false));
+    let displayed_id=Rc::new(std::cell::Cell::new(0u64));
     let current_url = Rc::new(RefCell::new(String::new()));
     let request_counter = std::sync::Arc::new(AtomicU64::new(0));
 
@@ -447,28 +460,25 @@ fn main() {
                 Job::Submit(form, selected) => {cache.clear();submit_form(&client, form, selected)},
                 Job::Download(url,path) => {
                     let message=match network::download(&client,&url,&path) {Ok(())=>"Download saved".into(),Err(e)=>format!("Download failed: {e}")};
-                    Page {request_id:0,url,title:"Download".into(),body:message.clone(),status:message,forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:true}
+                    if worker_tx.send(Delivery::Notice(id,message)).is_err(){break;}worker_wake.send(());continue;
                 }
             };
             page.request_id = id;
-            if worker_tx.send(page).is_err() { break; }
+            if worker_tx.send(Delivery::Loaded(page)).is_err() { break; }
             worker_wake.send(());
         }
     });
     let enqueue = {
         let counter = request_counter.clone();
+        let busy=busy.clone();
         let mut status = status.clone();
         Rc::new(RefCell::new(move |job: Job| {
-            let previous=counter.load(Ordering::SeqCst);
-            let id=previous+1;
-            // Publish the ID before sending to prevent a worker seeing a stale generation.
-            // On a full queue preserve the active job ID; only accepted jobs supersede it.
-            counter.store(id, Ordering::SeqCst);
+            let id=counter.load(Ordering::SeqCst)+1;
+            // Only accepted jobs supersede active GETs. Workers allow a just-issued newer ID.
             if jobs.try_send((id, job)).is_err() {
-                counter.store(previous, Ordering::SeqCst);
                 status.set_label("Network busy; try again shortly");
                 false
-            } else { status.set_label("Loading…"); true }
+            } else { counter.store(id,Ordering::SeqCst);busy.set(true);status.set_label("Loading…");true }
         }))
     };
     {
@@ -480,17 +490,7 @@ fn main() {
         });
     }
     let link_targets = Rc::new(RefCell::new(Vec::<String>::new()));
-    let navigate = {
-        let enqueue = enqueue.clone();
-        let history = history.clone();
-        let current_url = current_url.clone();
-        move |input: String| {
-            let previous = current_url.borrow().clone();
-            if (enqueue.borrow_mut())(Job::Navigate(input.clone())) && !previous.is_empty() && previous != input {
-                { let mut h=history.borrow_mut();if h.last()!=Some(&previous){h.push(previous);}if h.len()>100{h.remove(0);} }
-            }
-        }
-    };
+    let navigate={let enqueue=enqueue.clone();move|input:String|{(enqueue.borrow_mut())(Job::Navigate(input));}};
     {
         let navigate = navigate.clone();
         let address = address.clone();
@@ -503,13 +503,14 @@ fn main() {
         address_input.set_trigger(CallbackTrigger::EnterKey);
         address_input.set_callback(move |_| navigate(address_for_callback.value()));
     }
-    {
-        let enqueue = enqueue.clone();
-        let history = history.clone();
-        back.set_callback(move |_| {
-            let previous = history.borrow().last().cloned();
-            if let Some(previous) = previous {
-                if (enqueue.borrow_mut())(Job::Navigate(previous)) { history.borrow_mut().pop(); }
+    // Back and Forward restore bounded session snapshots without reissuing POST requests.
+    for (mut button,backward) in [(back.clone(),true),(forward.clone(),false)]{
+        let history=history.clone();let counter=request_counter.clone();let tx=tx.clone();let wake=wake_tx.clone();
+        button.set_callback(move |_|{
+            let snapshot=if backward{history.borrow_mut().back().cloned()}else{history.borrow_mut().forward().cloned()};
+            if let Some(mut page)=snapshot{
+                page.request_id=counter.fetch_add(1,Ordering::SeqCst)+1;
+                if tx.send(Delivery::Restored(page)).is_ok(){wake.send(());}
             }
         });
     }
@@ -528,20 +529,23 @@ fn main() {
     navigate("https://lite.duckduckgo.com/lite/".into());
     while app.wait() {
         if wake_rx.recv().is_some() {
-            while let Ok(page) = rx.try_recv() {
-                // FIX: ignore stale responses from slower, earlier requests.
-                if page.request_id != request_counter.load(Ordering::SeqCst) { continue; }
-                *current_url.borrow_mut() = page.url.clone();
+            while let Ok(delivery)=rx.try_recv(){
+                let (page,restored)=match delivery{Delivery::Loaded(p)=>(p,false),Delivery::Restored(p)=>(p,true),Delivery::Notice(id,message)=>{if id==request_counter.load(Ordering::SeqCst){busy.set(false);status.set_label(&message);}continue;}};
+                if page.request_id!=request_counter.load(Ordering::SeqCst){continue;}
+                busy.set(false);displayed_id.set(page.request_id);
+                if !restored{history.borrow_mut().push(history_snapshot(&page));}
+                if history.borrow().can_back(){back.activate();}else{back.deactivate();}
+                if history.borrow().can_forward(){forward.activate();}else{forward.deactivate();}
+                *current_url.borrow_mut()=page.url.clone();
                 let send: Rc<dyn Fn(forms::Form, Option<usize>)> = {
                     let enqueue = enqueue.clone();
-                    let counter = request_counter.clone();
-                    let history = history.clone();
-                    let current_url = current_url.clone();
+                    let displayed_id=displayed_id.clone();
+                    let busy=busy.clone();
                     let status = status.clone();
                     let page_id = page.request_id;
                     Rc::new(move |form, selected| {
                         // Reject submissions from a page superseded by another request.
-                        if counter.load(Ordering::SeqCst) != page_id { return; }
+                        if busy.get()||displayed_id.get()!=page_id{return;}
                         if let Err(error)=forms::validate(&form,selected) {
                             let mut status=status.clone();status.set_label(&error);return;
                         }
@@ -552,10 +556,7 @@ fn main() {
                                 if fltk::dialog::choice2_default(&prompt,"Cancel","Submit","")!=Some(1){return;}
                             }
                         }
-                        let previous = current_url.borrow().clone();
-                        if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {
-                            { let mut h=history.borrow_mut();if h.last()!=Some(&previous){h.push(previous);}if h.len()>100{h.remove(0);} }
-                        }
+                        (enqueue.borrow_mut())(Job::Submit(form,selected));
                     })
                 };
                 // On DuckDuckGo keep only the primary query form, not repeated filters and pagination.

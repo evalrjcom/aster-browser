@@ -133,7 +133,7 @@ pub fn navigate(runtime:&tokio::runtime::Runtime,client:&reqwest::Client,url:Url
     const MAX:usize=8*1024*1024;
     let client=client.clone();
     runtime.block_on(async {
-        if generation.load(Ordering::SeqCst)!=id{return Err("Navigation cancelled".into());}
+        if generation.load(Ordering::SeqCst)>id{return Err("Navigation cancelled".into());}
         let task=tokio::spawn(async move {
             let mut response=client.get(url).send().await.map_err(|e|e.to_string())?;
             let url=response.url().to_string();
@@ -157,7 +157,7 @@ pub fn navigate(runtime:&tokio::runtime::Runtime,client:&reqwest::Client,url:Url
             Ok(Navigation{url,code,cache_seconds,has_csp,html,text})
         });
         while !task.is_finished(){
-            if generation.load(Ordering::SeqCst)!=id{task.abort();let _=task.await;return Err("Navigation cancelled".into());}
+            if generation.load(Ordering::SeqCst)>id{task.abort();let _=task.await;return Err("Navigation cancelled".into());}
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         task.await.map_err(|e|e.to_string())?
