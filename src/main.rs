@@ -211,6 +211,23 @@ fn render_forms(
     let label_width = (width / 3).min(180);
     let mut y = panel.y() + 8;
     for form in forms {
+        // Keep the search page compact: one query field and one button, retaining
+        // the original hidden fields and default filter values for submission.
+        if Url::parse(&form.source).ok().is_some_and(|u|u.host_str()==Some("lite.duckduckgo.com")) {
+            if let Some(index)=form.controls.iter().position(|c|c.name=="q"&&!c.disabled&&matches!(c.kind.as_str(),"text"|"search")) {
+                let selected=form.controls.iter().position(|c|c.kind=="submit"&&!c.disabled);
+                let mut query=Input::new(x,y,(width-106).max(50),30,None);
+                query.set_value(&form.controls[index].value);
+                let mut search=Button::new(x+width-100,y,100,30,"Search");
+                let original=form.clone();let send=submit.clone();
+                query.set_trigger(CallbackTrigger::EnterKey);
+                query.set_callback(move |w|{let mut f=original.clone();f.controls[index].value=w.value();send(f,selected);});
+                let send=submit.clone();let input=query.clone();
+                search.set_callback(move |_|{let mut f=form.clone();f.controls[index].value=input.value();send(f,selected);});
+                y+=38;
+                continue;
+            }
+        }
         let model = Rc::new(RefCell::new(form));
         let controls = model.borrow().controls.clone();
         let has_submit = controls.iter().any(|c| c.kind == "submit" && !c.disabled);
