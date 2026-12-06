@@ -14,13 +14,15 @@ fn declarations(style: &str) -> impl Iterator<Item=(&str,&str)> {
 }
 
 fn visibility(style: &str) -> Option<bool> {
-    let mut hidden = None;
+    let mut display = None;
+    let mut visibility = None;
     for (key, value) in declarations(style) {
         let value = value.split('!').next().unwrap_or("").trim();
-        if key.eq_ignore_ascii_case("display") { hidden = Some(value.eq_ignore_ascii_case("none")); }
-        if key.eq_ignore_ascii_case("visibility") { hidden = Some(value.eq_ignore_ascii_case("hidden") || value.eq_ignore_ascii_case("collapse")); }
+        if key.eq_ignore_ascii_case("display") { display = Some(value.eq_ignore_ascii_case("none")); }
+        if key.eq_ignore_ascii_case("visibility") { visibility = Some(value.eq_ignore_ascii_case("hidden") || value.eq_ignore_ascii_case("collapse")); }
     }
-    hidden
+    // AUDIT: visibility:visible must not undo display:none on the same element.
+    if display==Some(true)||visibility==Some(true){Some(true)}else{display.or(visibility)}
 }
 
 fn color(value: &str) -> Option<(u8,u8,u8)> {
@@ -60,15 +62,18 @@ pub fn render(html: &str) -> (String, Appearance) {
     let doc = Html::parse_document(html);
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else { return (String::new(), Appearance::default()) };
     let mut hidden = HashMap::new();
+    let mut rules_left=256usize;
     let mut appearance = Appearance::default();
     // Limited CSS cascade: source order, then inline style. No external sheets or media rules.
     for sheet in doc.select(&Selector::parse("style").unwrap()).take(16) {
         let css = sheet.text().collect::<String>();
         if css.len() > 128*1024 { continue; }
-        for rule in css.split('}').take(512) {
+        for rule in css.split('}').take(128) {
+            if rules_left==0 {break;}
+            rules_left-=1;
             let Some((selector,style)) = rule.split_once('{') else { continue };
             let Ok(selector) = Selector::parse(selector.trim()) else { continue };
-            for element in doc.select(&selector) {
+            for element in doc.select(&selector).take(10000) {
                 if let Some(v) = visibility(style) { hidden.insert(element.id(), v); }
                 if element.id() == body.id() { apply_style(style,&mut appearance); }
             }
@@ -76,7 +81,9 @@ pub fn render(html: &str) -> (String, Appearance) {
     }
     if let Some(style) = body.value().attr("style") { apply_style(style,&mut appearance); }
     let mut text = String::new();
-    for node in body.descendants() {
+    // AUDIT: bound text traversal and rendered output independently of transfer size.
+    for node in body.descendants().take(100000) {
+        if text.len()>2*1024*1024 {text.push_str("\n[Rendering limit reached]");break;}
         let is_hidden = std::iter::once(node).chain(node.ancestors()).filter_map(ElementRef::wrap).any(|e| {
             let tag = e.value().name();
             matches!(tag,"script"|"style"|"head"|"svg"|"select"|"template"|"textarea")
@@ -109,6 +116,7 @@ mod tests {
         assert_eq!(style.foreground,Some((18,52,86)));
         assert_eq!(style.size,Some(18));
     }
+    #[test] fn display_none_beats_visible(){assert!(!render("<p style='display:none;visibility:visible'>Secret</p>").0.contains("Secret"));}
     #[test] fn lists_tables_and_alt() {
         let (text,_)=render("<ul><li>One</li><li>Two</li></ul><table><tr><td>A</td><td>B</td></tr></table><img alt='Map'>");
         assert!(text.contains("• One"));
