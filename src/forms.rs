@@ -186,7 +186,7 @@ fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
+pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String, bool), String> {
     validate(form,submit_index)?;
     let effective_form=effective(form,submit_index);
     let form=&effective_form;
@@ -198,7 +198,7 @@ pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Opt
     }
     validate_credentials(form, &url)?;
     let fields = pairs(form, submit_index);
-    let mut response = if form.method == "POST" {
+    let response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
             for (name, value) in fields { multipart = multipart.text(name, value); }
@@ -229,16 +229,9 @@ pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Opt
     if !crate::network::text_content(&response) { return Err("Form response is not a supported text document".into()); }
     let status = response.status().to_string();
     let final_url = response.url().to_string();
-    // FIX: limit response bodies to prevent unbounded allocations.
-    if response.content_length().is_some_and(|n| n > 8 * 1024 * 1024) {
-        return Err("Response exceeds 8 MiB safety limit".into());
-    }
-    let mut bytes = Vec::new();
-    // FIX: stream no more than 8 MiB + 1 byte; Content-Length may be absent.
-    (&mut response).take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > 8 * 1024 * 1024 { return Err("Response exceeds 8 MiB safety limit".into()); }
-    let html = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((final_url, html, status))
+    let is_html=crate::network::is_html(&response);
+    let html=crate::network::read_document(response)?;
+    Ok((final_url, html, status, is_html))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use fltk::{
     frame::Frame, group::{Flex, Scroll}, input::{Input, SecretInput, MultilineInput}, prelude::*, text::{TextBuffer, TextDisplay},
     window::Window,
 };
-use std::{io::Read, cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread};
+use std::{cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread};
 use url::Url;
 use scraper::{Html, Selector};
 
@@ -96,7 +96,7 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !network::safe_url(&parsed) { return error("Only HTTP and HTTPS are supported".into()); }
-    let mut response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
+    let response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
     let code = response.status();
     let final_url = response.url().to_string();
     let cache_seconds=network::cache_seconds(&response);
@@ -105,17 +105,10 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
         let mut page=error("Binary resource: use Download to save it".into());
         page.url=final_url;page.downloadable=code.is_success();return page;
     }
-    // FIX: reject oversized responses before allocating a page-sized string.
-    if response.content_length().is_some_and(|n| n > 8 * 1024 * 1024) {
-        return error("Page exceeds 8 MiB safety limit".into());
-    }
-    let mut bytes = Vec::new();
-    // FIX: take() enforces the limit even for chunked responses without Content-Length.
-    if let Err(e) = (&mut response).take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
-        return error(e.to_string());
-    }
-    if bytes.len() > 8 * 1024 * 1024 { return error("Page exceeds 8 MiB safety limit".into()); }
-    let html = String::from_utf8_lossy(&bytes).into_owned();
+    let html_document=network::is_html(&response);
+    let html=match network::read_document(response){Ok(text)=>text,Err(e)=>return error(e)};
+    // AUDIT: do not interpret plain text, JSON or unknown content as HTML or JS.
+    if !html_document {return Page{request_id:0,url:final_url.clone(),title:final_url,body:html,status:format!("HTTP {code} · Text document"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
             return fetch_page_inner(client, target, 1);
@@ -151,7 +144,8 @@ fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
 
 fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: Option<usize>) -> Page {
     match forms::submit(client, &form, selected) {
-        Ok((url, html, status)) => {
+        Ok((url, html, status, is_html)) => {
+            if !is_html {return Page{request_id:0,url:url.clone(),title:url,body:html,status:format!("HTTP {status} · Text response"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
             let title = extract_title(&html).unwrap_or_else(|| url.clone());
             let (body,appearance)=render::render(&html);
             let forms = forms::parse(&html, &url);
