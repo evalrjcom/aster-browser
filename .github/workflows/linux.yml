@@ -23,7 +23,7 @@ jobs:
       - name: Install FLTK Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libxrandr-dev libgl1-mesa-dev libglu1-mesa-dev libfontconfig1-dev libpango1.0-dev libasound2-dev xvfb xauth xdotool
+          sudo apt-get install -y build-essential cmake pkg-config libx11-dev libxext-dev libxft-dev libxinerama-dev libxcursor-dev libxrender-dev libxfixes-dev libxrandr-dev libgl1-mesa-dev libglu1-mesa-dev libfontconfig1-dev libpango1.0-dev libasound2-dev xvfb xauth xdotool openssl
       - uses: Swatinem/rust-cache@v2
       - name: Check Rust formatting
         run: cargo fmt --all -- --check

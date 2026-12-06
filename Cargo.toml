@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 fltk = { version = "1.5", features = ["fltk-bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2", "gzip", "brotli", "deflate", "charset", "multipart", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "http2", "gzip", "brotli", "deflate", "charset", "multipart", "cookies"] }
 url = "2.5"
 scraper = "0.23"
 cssparser = "0.34"

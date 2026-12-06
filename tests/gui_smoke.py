@@ -5,9 +5,11 @@ import http.server
 import os
 import select
 import socket
+import ssl
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -122,5 +124,55 @@ def main():
             worker.join(timeout=5)
 
 
+def verify_tls(binary):
+    with tempfile.TemporaryDirectory(prefix="aster-test-tls-") as tmp:
+        work = Path(tmp)
+        (work / "server.cnf").write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=DNS:localhost\n"
+        )
+
+        def openssl(*args):
+            subprocess.run(
+                ["openssl", *args], cwd=work, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=True, timeout=15,
+            )
+
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=Aster smoke CA",
+                "-addext", "basicConstraints=critical,CA:TRUE")
+        openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key",
+                "-out", "server.csr", "-subj", "/CN=localhost")
+        openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey",
+                "ca.key", "-CAcreateserial", "-days", "1", "-extfile", "server.cnf",
+                "-out", "server.pem")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(work / "server.pem", work / "server.key")
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            env = dict(os.environ, NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1")
+            trusted = dict(env, SSL_CERT_FILE=str(work / "ca.pem"))
+            for host, cert_env, title in [
+                ("localhost", trusted, "Aster smoke home"),
+                ("localhost", env, "Error"),
+                ("127.0.0.1", trusted, "Error"),
+            ]:
+                browser = subprocess.Popen(
+                    [binary, f"https://{host}:{server.server_port}/"], env=cert_env,
+                )
+                try:
+                    wait_for_window(title)
+                finally:
+                    browser.terminate()
+                    browser.wait(timeout=5)
+            server.shutdown()
+            worker.join(timeout=5)
+        print("TLS smoke passed: platform CA trusted, unknown CA and hostname mismatch rejected")
+
+
 if __name__ == "__main__":
     main()
+    verify_tls(str(Path(sys.argv[1]).resolve()))

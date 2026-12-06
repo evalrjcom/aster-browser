@@ -9,7 +9,7 @@ cargo test --locked
 cargo build --locked --release
 ```
 
-Run `target/release/aster-browser` on Linux or `target/release/aster-browser.exe` on Windows. Pass an optional URL or quoted search query to open it on startup. The Linux GUI regression uses Python 3, Xvfb, xauth and xdotool.
+Run `target/release/aster-browser` on Linux or `target/release/aster-browser.exe` on Windows. Pass an optional URL or quoted search query to open it on startup. The Linux GUI regression uses Python 3, Xvfb, xauth, xdotool, and OpenSSL to generate temporary TLS test certificates.
 
 ```sh
 xvfb-run -a -s "-screen 0 1200x900x24" python3 tests/gui_smoke.py target/release/aster-browser
