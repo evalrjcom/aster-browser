@@ -76,7 +76,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
 
       - name: Publish verified prerelease
-        if: (github.event_name == 'workflow_dispatch' && inputs.publish == true) || (github.event_name == 'push' && steps.plan.outputs.tag == 'v0.2.0' && steps.plan.outputs.create == 'false')
+        if: github.event_name == 'workflow_dispatch' && inputs.publish == true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,10 +95,14 @@ jobs:
             $asset = $release.assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' -and $_.size -gt 0 }
             if (-not $asset) { throw "Missing verified asset: $name" }
           }
-          if ($env:RELEASE_TAG -eq 'v0.2.0') {
-            if ($release.id -ne 471360906 -or $release.target_commitish -ne '6b22eb6b6a24a49f4a44c6db450831671d99792e') { throw "Unexpected v0.2.0 release identity" }
-            $zip = $release.assets | Where-Object { $_.name -eq 'aster-browser-windows-x64.zip' }
-            if ($zip.digest -ne 'sha256:c91146658164dab535b68e65a109f2f8b7efb139d820a1951179ef0c7dae45dd') { throw "Unexpected v0.2.0 artifact digest" }
-          }
+          # AUDIT: verify asset digest against the checksum file for every version.
+          $dir = Join-Path $env:RUNNER_TEMP "release-verify-$releaseId"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = $release.assets | Where-Object { $_.name -eq 'aster-browser-windows-x64.zip' }
+          $sum = $release.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }
+          gh api "repos/$env:GITHUB_REPOSITORY/releases/assets/$($sum.id)" -H 'Accept: application/octet-stream' > (Join-Path $dir 'SHA256SUMS.txt')
+          if ($LASTEXITCODE -ne 0) { throw "Cannot read uploaded checksum" }
+          $expected = ((Get-Content (Join-Path $dir 'SHA256SUMS.txt') -Raw).Trim() -split '\s+')[0].ToLower()
+          if ($expected -notmatch '^[0-9a-f]{64}$' -or $zip.digest -ne "sha256:$expected") { throw "Release checksum mismatch" }
           gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -F draft=false -F prerelease=true --jq '.html_url'
           if ($LASTEXITCODE -ne 0) { throw "Publication failed" }

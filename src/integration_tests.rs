@@ -39,8 +39,8 @@ fn submits_get_to_loopback() {
     let (url,worker)=server();
     let form=forms::parse("<form action='/search?old=1'><input name=q value='rust & fltk'></form>",&url).remove(0);
     let client=network::create_client().unwrap();
-    let (_,html,_)=forms::submit(&client,&form,None).unwrap();
-    assert!(html.contains("OK"));
+    let (_,html,_,is_html)=forms::submit(&client,&form,None).unwrap();
+    assert!(html.contains("OK"));assert!(is_html);
     let req=worker.join().unwrap();
     assert!(req.starts_with("GET /search?q=rust+%26+fltk HTTP/1.1"));
     assert!(!req.contains("old=1"));

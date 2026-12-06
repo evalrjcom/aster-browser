@@ -10,7 +10,7 @@ use fltk::{
     frame::Frame, group::{Flex, Scroll}, input::{Input, SecretInput, MultilineInput}, prelude::*, text::{TextBuffer, TextDisplay},
     window::Window,
 };
-use std::{io::Read, cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread};
+use std::{cell::RefCell, rc::Rc, sync::{mpsc, atomic::{AtomicU64, Ordering}}, thread};
 use url::Url;
 use scraper::{Html, Selector};
 
@@ -96,7 +96,7 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
     let error = |message: String| Page { request_id: 0, url: url.clone(), title: "Error".into(), body: message.clone(), status: message, forms: Vec::new(), links: Vec::new(), appearance: render::Appearance::default(), cache_seconds: 0, downloadable: false };
     let parsed = match Url::parse(&url) { Ok(u) => normalize_duckduckgo(u), Err(e) => return error(e.to_string()) };
     if !network::safe_url(&parsed) { return error("Only HTTP and HTTPS are supported".into()); }
-    let mut response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
+    let response = match client.get(parsed).send() { Ok(r) => r, Err(e) => return error(e.to_string()) };
     let code = response.status();
     let final_url = response.url().to_string();
     let cache_seconds=network::cache_seconds(&response);
@@ -105,17 +105,10 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
         let mut page=error("Binary resource: use Download to save it".into());
         page.url=final_url;page.downloadable=code.is_success();return page;
     }
-    // FIX: reject oversized responses before allocating a page-sized string.
-    if response.content_length().is_some_and(|n| n > 8 * 1024 * 1024) {
-        return error("Page exceeds 8 MiB safety limit".into());
-    }
-    let mut bytes = Vec::new();
-    // FIX: take() enforces the limit even for chunked responses without Content-Length.
-    if let Err(e) = (&mut response).take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes) {
-        return error(e.to_string());
-    }
-    if bytes.len() > 8 * 1024 * 1024 { return error("Page exceeds 8 MiB safety limit".into()); }
-    let html = String::from_utf8_lossy(&bytes).into_owned();
+    let html_document=network::is_html(&response);
+    let html=match network::read_document(response){Ok(text)=>text,Err(e)=>return error(e)};
+    // AUDIT: do not interpret plain text, JSON or unknown content as HTML or JS.
+    if !html_document {return Page{request_id:0,url:final_url.clone(),title:final_url,body:html,status:format!("HTTP {code} · Text document"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
             return fetch_page_inner(client, target, 1);
@@ -133,7 +126,9 @@ fn fetch_page_inner(client: &reqwest::blocking::Client, input: String, redirect_
             Err(_) => { js_status="Inline JS blocked or failed".into(); }
         }
     }
-    Page { request_id: 0, url: final_url.clone(), title, body, forms: forms::parse(&html, &final_url), links: extract_links(&html, &final_url), appearance, cache_seconds: if experimental {0} else {cache_seconds}, downloadable:false, status: format!("HTTP {code} · {js_status}") }
+    let page_forms=forms::parse(&html,&final_url);
+    let cache_seconds=if experimental || !page_forms.is_empty() || url!=final_url {0}else{cache_seconds};
+    Page { request_id: 0, url: final_url.clone(), title, body, forms: page_forms, links: extract_links(&html, &final_url), appearance, cache_seconds, downloadable:false, status: format!("HTTP {code} · {js_status}") }
 }
 
 fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
@@ -149,7 +144,8 @@ fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
 
 fn submit_form(client: &reqwest::blocking::Client, form: forms::Form, selected: Option<usize>) -> Page {
     match forms::submit(client, &form, selected) {
-        Ok((url, html, status)) => {
+        Ok((url, html, status, is_html)) => {
+            if !is_html {return Page{request_id:0,url:url.clone(),title:url,body:html,status:format!("HTTP {status} · Text response"),forms:Vec::new(),links:Vec::new(),appearance:render::Appearance::default(),cache_seconds:0,downloadable:false};}
             let title = extract_title(&html).unwrap_or_else(|| url.clone());
             let (body,appearance)=render::render(&html);
             let forms = forms::parse(&html, &url);
@@ -166,6 +162,8 @@ fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
     let doc = Html::parse_document(html);
     let all = Selector::parse("a[href]").unwrap();
     let base = match Url::parse(base) { Ok(u) => u, Err(_) => return Vec::new() };
+    // AUDIT: resolve relative anchors against the first valid HTML base URL.
+    let document_base=doc.select(&Selector::parse("base[href]").unwrap()).next().and_then(|e|base.join(e.value().attr("href")?).ok()).filter(network::safe_url).unwrap_or_else(||base.clone());
     let duckduckgo = base.host_str().map(|h| h == "duckduckgo.com" || h.ends_with(".duckduckgo.com")).unwrap_or(false);
     let mut links = Vec::new();
     for a in doc.select(&all) {
@@ -173,9 +171,9 @@ fn extract_links(html: &str, base: &str) -> Vec<(String, String)> {
             continue;
         }
         let title = a.text().collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-        if title.is_empty() { continue; }
+        if title.is_empty() || a.ancestors().filter_map(scraper::ElementRef::wrap).any(|e|e.value().attr("hidden").is_some()) { continue; }
         let href = a.value().attr("href").unwrap_or("");
-        let url = match base.join(href) { Ok(u) if matches!(u.scheme(), "http" | "https") => unwrap_search_redirect(u.as_str()), _ => continue };
+        let url = match document_base.join(href) { Ok(u) if network::safe_url(&u) => unwrap_search_redirect(u.as_str()), _ => continue };
         if !links.iter().any(|(_, u)| *u == url) {
             links.push((title, url));
         }
@@ -287,7 +285,7 @@ fn render_forms(
                     widget.set_callback(move |w| {
                         let mut form = state.borrow_mut();
                         let c = &mut form.controls[index];
-                        if let Some((value, _)) = c.options.get(w.value().max(0) as usize) {
+                        if let Some((value, _)) = usize::try_from(w.value()).ok().and_then(|i|c.options.get(i)) {
                             c.value = value.clone();
                         }
                     });
@@ -427,13 +425,17 @@ fn main() {
         let mut cache=std::collections::HashMap::<String,(std::time::Instant,Page)>::new();
         while let Ok((id, job)) = job_rx.recv() {
             // Superseded queued requests are skipped. An active request still has a bounded timeout.
-            if id < worker_counter.load(Ordering::SeqCst) { continue; }
+            // AUDIT: queued submissions/downloads are explicit user actions; do not silently discard them.
+            if id < worker_counter.load(Ordering::SeqCst) && matches!(&job,Job::Navigate(_)) { continue; }
             let mut page = match job {
                 Job::Navigate(input) => {
+                    // AUDIT: default to no page cache because session cookies can change.
+                    if !std::env::args().any(|a|a=="--public-cache") {fetch_page(&client,input)} else {
                     let key=unwrap_search_redirect(&resolve_address(&input));
                     cache.retain(|_,(expires,_)|*expires>std::time::Instant::now());
                     if let Some((_,page))=cache.get(&key) { let mut p=page.clone();p.status.push_str(" · cached");p }
                     else { let p=fetch_page(&client,input);if p.cache_seconds>0 { if cache.len()>=8 {cache.clear();}cache.insert(key,(std::time::Instant::now()+std::time::Duration::from_secs(p.cache_seconds),p.clone())); } p }
+                    }
                 }
                 Job::Submit(form, selected) => {cache.clear();submit_form(&client, form, selected)},
                 Job::Download(url,path) => {
@@ -531,6 +533,13 @@ fn main() {
                         if let Err(error)=forms::validate(&form,selected) {
                             let mut status=status.clone();status.set_label(&error);return;
                         }
+                        let effective=forms::effective(&form,selected);
+                        if let (Ok(source),Ok(target))=(Url::parse(&effective.source),Url::parse(&effective.action)) {
+                            if !network::same_origin(&source,&target) {
+                                let prompt=format!("Submit form to another origin?\n{}",target.origin().ascii_serialization());
+                                if fltk::dialog::choice2_default(&prompt,"Cancel","Submit","")!=Some(1){return;}
+                            }
+                        }
                         let previous = current_url.borrow().clone();
                         if (enqueue.borrow_mut())(Job::Submit(form, selected)) && !previous.is_empty() {
                             { let mut h=history.borrow_mut();if h.last()!=Some(&previous){h.push(previous);}if h.len()>100{h.remove(0);} }
@@ -540,8 +549,9 @@ fn main() {
                 // On DuckDuckGo keep only the primary query form, not repeated filters and pagination.
                 let mut visible_forms=page.forms;
                 if Url::parse(&page.url).ok().and_then(|u|u.host_str().map(str::to_owned)).is_some_and(|h|h=="lite.duckduckgo.com") {
-                    visible_forms.retain(|f|f.controls.iter().any(|c|c.name=="q" && matches!(c.kind.as_str(),"text"|"search")));
-                    visible_forms.truncate(1);
+                    // AUDIT: preserve next/previous result submit-only forms.
+                    visible_forms.retain(|f|f.controls.iter().any(|c|!c.disabled && c.name=="q" && matches!(c.kind.as_str(),"text"|"search")) || (f.controls.iter().any(|c|!c.disabled&&c.kind=="submit") && f.controls.iter().filter(|c|!c.disabled&&c.kind!="hidden").all(|c|c.kind=="submit")));
+                    visible_forms.truncate(4);
                 }
                 let form_height = render_forms(&mut form_panel, visible_forms, send);
                 column.fixed(&form_panel, form_height);
@@ -595,6 +605,7 @@ mod tests {
         assert!(resolve_address("hello world").contains("lite.duckduckgo.com/lite/?q=hello+world"));
     }
     #[test] fn title() { assert_eq!(extract_title("<title>Hi &amp; bye</title>").as_deref(), Some("Hi & bye")); }
+    #[test] fn base_links_and_unsafe_urls() {let links=extract_links("<base href='/docs/'><a href='intro'>Intro</a><a href='https://user:secret@example.org/'>Bad</a>","https://example.org/");assert_eq!(links,vec![("Intro".into(),"https://example.org/docs/intro".into())]);}
     #[test] fn links() { assert_eq!(extract_links("<a href=\"/docs\">Docs</a>", "https://example.org/")[0].1, "https://example.org/docs"); }
     #[test] fn text() { assert!(!plain_text("<head><title>secret</title></head><p>Hello</p><script>evil()</script>").contains("evil")); }
 }

@@ -49,7 +49,9 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
     let control_sel = Selector::parse("input,textarea,select,button").unwrap();
     let option_sel = Selector::parse("option").unwrap();
     let mut forms = Vec::new();
-    for form in document.select(&form_sel) {
+    // AUDIT: bound form and control counts to limit native widget allocation.
+    for form in document.select(&form_sel).take(16) {
+        let mut over_budget=false;
         let action_attr = attr(&form, "action");
         let base_url = Url::parse(base).ok();
         let base_selector=Selector::parse("base[href]").unwrap();
@@ -61,13 +63,14 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
         let enctype = { let e = attr(&form, "enctype").to_ascii_lowercase(); if e.is_empty() { "application/x-www-form-urlencoded".to_string() } else { e } };
         let mut controls = Vec::new();
         // HTML associates controls with their explicit form owner or nearest enclosing form.
-        for el in document.select(&control_sel) {
+        for el in document.select(&control_sel).take(4097) {
             let owns=if let Some(owner)=el.value().attr("form") {
                 form.value().attr("id").is_some_and(|id|id==owner)
             } else {
                 el.ancestors().filter_map(ElementRef::wrap).find(|p|p.value().name()=="form").is_some_and(|p|p.id()==form.id())
             };
             if !owns { continue; }
+            if controls.len()>=64 {over_budget=true;break;}
             let tag = el.value().name();
             let kind = if tag == "input" {
                 let t = attr(&el, "type").to_ascii_lowercase();
@@ -80,12 +83,13 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
             let mut value = attr(&el, "value");
             let mut options = Vec::new();
             let mut selected_values = Vec::new();
-            let multiple = kind == "select" && el.value().attr("multiple").is_some();
+            let multiple = matches!(kind.as_str(),"select"|"email") && el.value().attr("multiple").is_some();
             // Never trust a website-supplied file path.
             if kind == "file" { value.clear(); }
             if kind == "textarea" { value = el.text().collect::<String>(); }
             if kind == "select" {
-                for opt in el.select(&option_sel) {
+                for (i,opt) in el.select(&option_sel).take(129).enumerate() {
+                    if i>=128 {over_budget=true;break;}
                     if opt.value().attr("disabled").is_some() || opt.ancestors().filter_map(ElementRef::wrap).any(|p| p.value().name()=="optgroup" && p.value().attr("disabled").is_some()) { continue; }
                     let text = opt.text().collect::<String>().trim().to_owned();
                     let val = opt.value().attr("value").unwrap_or(&text).to_owned();
@@ -120,6 +124,8 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
                 no_validate:el.value().attr("formnovalidate").is_some(),
             });
         }
+        // AUDIT: omit oversized forms instead of submitting incomplete fields.
+        if over_budget || document.select(&control_sel).take(4097).count()>4096 {continue;}
         forms.push(Form { action, source: base.to_owned(), no_validate:form.value().attr("novalidate").is_some(), method, enctype, controls });
     }
     forms
@@ -134,7 +140,8 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
         // FIX: unchecked and unnamed controls never contribute parameters.
         if matches!(control.kind.as_str(), "checkbox" | "radio") && !control.checked { continue; }
         if control.kind == "select" && control.multiple {
-            result.extend(control.selected_values.iter().cloned().map(|v|(control.name.clone(),v)));
+            // AUDIT: preserve option document order, not click order.
+            result.extend(control.options.iter().filter(|(v,_)|control.selected_values.contains(v)).map(|(v,_)|(control.name.clone(),v.clone())));
         } else if control.kind != "select" || !control.options.is_empty() {
             result.push((control.name.clone(), control.value.clone()));
         }
@@ -166,7 +173,7 @@ pub fn validate(form:&Form, selected:Option<usize>)->Result<(),String>{
         if c.required&&!present{return Err(format!("{} is required",c.label));}
         if !present {continue;}
         let valid=match c.kind.as_str(){
-            "email"=>c.value.split('@').count()==2&&!c.value.starts_with('@')&&!c.value.ends_with('@')&&!c.value.contains(char::is_whitespace),
+            "email"=>{let valid=|v:&str|{let v=v.trim();v.split('@').count()==2&&!v.starts_with('@')&&!v.ends_with('@')&&!v.contains(char::is_whitespace)};if c.multiple{c.value.split(',').all(valid)}else{valid(&c.value)}},
             "url"=>Url::parse(&c.value).is_ok(),
             "number"|"range"=>c.value.parse::<f64>().is_ok_and(f64::is_finite),
             _=>true,
@@ -183,7 +190,7 @@ fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String), String> {
+pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Option<usize>) -> Result<(String, String, String, bool), String> {
     validate(form,submit_index)?;
     let effective_form=effective(form,submit_index);
     let form=&effective_form;
@@ -195,7 +202,7 @@ pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Opt
     }
     validate_credentials(form, &url)?;
     let fields = pairs(form, submit_index);
-    let mut response = if form.method == "POST" {
+    let response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
             for (name, value) in fields { multipart = multipart.text(name, value); }
@@ -226,16 +233,9 @@ pub fn submit(client: &reqwest::blocking::Client, form: &Form, submit_index: Opt
     if !crate::network::text_content(&response) { return Err("Form response is not a supported text document".into()); }
     let status = response.status().to_string();
     let final_url = response.url().to_string();
-    // FIX: limit response bodies to prevent unbounded allocations.
-    if response.content_length().is_some_and(|n| n > 8 * 1024 * 1024) {
-        return Err("Response exceeds 8 MiB safety limit".into());
-    }
-    let mut bytes = Vec::new();
-    // FIX: stream no more than 8 MiB + 1 byte; Content-Length may be absent.
-    (&mut response).take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > 8 * 1024 * 1024 { return Err("Response exceeds 8 MiB safety limit".into()); }
-    let html = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((final_url, html, status))
+    let is_html=crate::network::is_html(&response);
+    let html=crate::network::read_document(response)?;
+    Ok((final_url, html, status, is_html))
 }
 
 #[cfg(test)]
@@ -305,4 +305,16 @@ mod ownership_tests {
         assert_eq!(effective(&f,Some(1)).action,"https://example.org/other");
         assert_eq!(effective(&f,Some(1)).method,"POST");
     }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    #[test] fn multiple_email_and_order() {
+        let mut f=parse("<form><input type=email multiple name=e value='a@x.org,b@y.org'><select multiple name=s><option value=a>A</option><option value=b>B</option></select></form>","https://example.org/").remove(0);
+        assert!(validate(&f,None).is_ok());
+        f.controls[1].selected_values=vec!["b".into(),"a".into()];
+        assert_eq!(pairs(&f,None)[1..], [("s".into(),"a".into()),("s".into(),"b".into())]);
+    }
+    #[test] fn bounded_controls(){let html=format!("<form>{}</form>","<input name=x>".repeat(100));assert!(parse(&html,"https://example.org/").is_empty());}
 }
