@@ -15,3 +15,9 @@
 - Staged downloads until complete, skipped ambiguous HTML media types, bounded decoded content and markup, and removed the completion delay from cancellable HTTP reads.
 - Preserved disabled select placeholders and duplicate option labels, ignored unsupported readonly attributes, normalized submitted line endings, and protected Unix upload opens from blocking on nonregular files.
 - Preserved links on JavaScript title-only edits and corrected DOM reparenting and cycle handling. Added regression and native GUI coverage.
+
+### Verification and responsiveness
+
+- Shared immutable render data across session history, the page cache, and the visible page. Linux CI records first render and peak memory.
+- Extended Stop and superseded-navigation cancellation through HTML parsing, CSS matching, text rendering, form discovery, and the experimental script worker.
+- Added continuous engine fuzzing and a Windows native form and download smoke test.

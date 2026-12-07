@@ -1,0 +1,44 @@
+name: Browser engine fuzzing
+on:
+  push:
+    branches: [main, 'feature/**']
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '47 8 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  libfuzzer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: engine-fuzz
+      - name: Check the locked fuzz manifest
+        run: cargo metadata --locked --manifest-path fuzz/Cargo.toml --format-version 1 > /dev/null
+      - name: Fuzz page processing
+        shell: bash
+        env:
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '240' || '25' }}
+        run: |
+          for target in html_render css decode forms; do
+            mkdir -p "fuzz/corpus/$target"
+            cp fuzz/seeds/"$target"/* "fuzz/corpus/$target/"
+            cargo +nightly fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=10
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
