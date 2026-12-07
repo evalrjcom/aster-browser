@@ -1,15 +1,14 @@
-mod cookies;
-mod css;
-mod forms;
 mod history;
-#[cfg(test)]
-mod integration_tests;
-mod network;
-mod render;
 mod script;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod worker_sandbox;
-use base64::Engine as _;
+use aster_browser::{
+    address::unwrap_search_redirect,
+    cancel::{Cancellation, Cancelled},
+    cookies,
+    document::parse_bounded_document,
+    forms, network, render,
+};
 use fltk::{
     app,
     browser::HoldBrowser,
@@ -28,22 +27,36 @@ use std::{
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
     thread,
 };
 use url::Url;
+
+#[derive(Default)]
+struct RenderSnapshot {
+    body: String,
+    links: Vec<render::Link>,
+    appearance: render::Appearance,
+}
+
+impl RenderSnapshot {
+    fn text(body: String) -> Arc<Self> {
+        Arc::new(Self {
+            body,
+            ..Self::default()
+        })
+    }
+}
 
 #[derive(Clone)]
 struct Page {
     request_id: u64,
     url: String,
     title: String,
-    body: String,
+    render: Arc<RenderSnapshot>,
     status: String,
     forms: Vec<forms::Form>,
-    links: Vec<render::Link>,
-    appearance: render::Appearance,
     cache_seconds: u64,
     downloadable: bool,
 }
@@ -103,65 +116,6 @@ fn resolve_address(input: &str) -> String {
     url.query_pairs_mut().append_pair("q", input);
     url.to_string()
 }
-fn unwrap_search_redirect(input: &str) -> String {
-    let mut current = input.to_string();
-    for _ in 0..3 {
-        let parsed = match Url::parse(&current) {
-            Ok(url) => url,
-            Err(_) => break,
-        };
-        if !network::safe_url(&parsed) {
-            break;
-        }
-        let safe_target = |target: &Url| {
-            network::safe_url(target) && !(parsed.scheme() == "https" && target.scheme() == "http")
-        };
-        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-        let is_ddg = matches!(
-            host.as_str(),
-            "duckduckgo.com"
-                | "www.duckduckgo.com"
-                | "links.duckduckgo.com"
-                | "lite.duckduckgo.com"
-        );
-        let is_google = host == "www.google.com" || host == "google.com";
-        let is_bing = host == "www.bing.com" || host == "bing.com";
-        let candidate = if is_ddg && parsed.path().starts_with("/l/") {
-            parsed
-                .query_pairs()
-                .filter(|(k, _)| k == "uddg")
-                .find_map(|(_, v)| Url::parse(&v).ok().filter(safe_target))
-        } else if is_google && parsed.path() == "/url" {
-            parsed
-                .query_pairs()
-                .filter(|(k, _)| k == "q" || k == "url")
-                .find_map(|(_, v)| Url::parse(&v).ok().filter(safe_target))
-        } else if is_bing && parsed.path() == "/ck/a" {
-            parsed
-                .query_pairs()
-                .filter(|(k, _)| k == "u")
-                .find_map(|(_, v)| {
-                    let encoded = v.strip_prefix("a1")?;
-                    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(encoded.trim_end_matches('='))
-                        .ok()
-                        .or_else(|| {
-                            base64::engine::general_purpose::STANDARD_NO_PAD
-                                .decode(encoded.trim_end_matches('='))
-                                .ok()
-                        })?;
-                    Url::parse(std::str::from_utf8(&decoded).ok()?)
-                        .ok()
-                        .filter(safe_target)
-                })
-        } else {
-            None
-        };
-        let Some(target) = candidate else { break };
-        current = target.to_string();
-    }
-    current
-}
 // Prefer the text-only search endpoint without relying on a response banner.
 fn normalize_duckduckgo(mut url: Url) -> Url {
     if matches!(
@@ -188,33 +142,38 @@ fn fetch_page(
     counter: &AtomicU64,
     id: u64,
     experimental: bool,
-) -> Page {
+) -> Result<Page, Cancelled> {
+    let superseded = || counter.load(Ordering::SeqCst) > id;
+    let cancel = Cancellation::new(&superseded);
+    cancel.check()?;
     let error = |message: String| Page {
         request_id: 0,
         url: url.clone(),
         title: "Error".into(),
-        body: message.clone(),
+        render: RenderSnapshot::text(message.clone()),
         status: message,
         forms: Vec::new(),
-        links: Vec::new(),
-        appearance: render::Appearance::default(),
         cache_seconds: 0,
         downloadable: false,
     };
     if url.len() > 8192 {
-        return error("Address exceeds 8 KiB".into());
+        return Ok(error("Address exceeds 8 KiB".into()));
     }
     let parsed = match Url::parse(&url) {
         Ok(u) => normalize_duckduckgo(u),
-        Err(e) => return error(e.to_string()),
+        Err(e) => return Ok(error(e.to_string())),
     };
     if !network::safe_url(&parsed) {
-        return error("Only HTTP and HTTPS are supported".into());
+        return Ok(error("Only HTTP and HTTPS are supported".into()));
     }
     let response = match network::navigate(runtime, client, parsed, counter, id) {
         Ok(r) => r,
-        Err(e) => return error(e),
+        Err(e) => {
+            cancel.check()?;
+            return Ok(error(e));
+        }
     };
+    cancel.check()?;
     let code = response.code;
     let final_url = response.url;
     let cache_seconds = response.cache_seconds;
@@ -224,22 +183,20 @@ fn fetch_page(
         let mut page = error("Binary resource: use Download to save it".into());
         page.url = final_url;
         page.downloadable = code.is_success();
-        return page;
+        return Ok(page);
     };
     // AUDIT: do not interpret plain text, JSON or unknown content as HTML or JS.
     if !html_document {
-        return Page {
+        return Ok(Page {
             request_id: 0,
             url: final_url.clone(),
             title: final_url,
-            body: html,
+            render: RenderSnapshot::text(html),
             status: format!("HTTP {code} · Text document"),
             forms: Vec::new(),
-            links: Vec::new(),
-            appearance: render::Appearance::default(),
             cache_seconds: 0,
             downloadable: false,
-        };
+        });
     }
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
@@ -247,16 +204,20 @@ fn fetch_page(
         }
     }
     // Parse once; share the same HTML tree across title, renderer, forms, links and JS.
-    let document = match parse_bounded_document(&html) {
+    let document = match parse_bounded_document(&html, cancel) {
         Ok(document) => document,
-        Err(message) => return error(message.into()),
+        Err(message) => {
+            cancel.check()?;
+            return Ok(error(message.into()));
+        }
     };
     let mut title = document_title(&document).unwrap_or_else(|| final_url.clone());
-    let (mut body, appearance, mut links) = render::render_document(&document, &final_url);
+    let (mut body, appearance, mut links) =
+        render::render_cancellable(&document, &final_url, cancel)?;
     // Opt-in only: no external JS, and conservatively respect any declared CSP.
     let mut js_status = "JavaScript off".to_owned();
     if experimental && !has_csp {
-        match script::run_isolated(&document, &title) {
+        match script::run_isolated(&document, &title, cancel) {
             Ok(Some((t, b))) => {
                 title = t;
                 if let Some(text) = b {
@@ -274,24 +235,26 @@ fn fetch_page(
             }
         }
     }
-    let page_forms = forms::parse_document(&document, &final_url);
+    let page_forms = forms::parse_cancellable(&document, &final_url, cancel)?;
     let cache_seconds = if experimental || !page_forms.is_empty() || url != final_url {
         0
     } else {
         cache_seconds
     };
-    Page {
+    Ok(Page {
         request_id: 0,
         url: final_url.clone(),
         title,
-        body,
+        render: Arc::new(RenderSnapshot {
+            body,
+            links,
+            appearance,
+        }),
         forms: page_forms,
-        links,
-        appearance,
         cache_seconds,
         downloadable: false,
         status: format!("HTTP {code} · {js_status}"),
-    }
+    })
 }
 
 fn duckduckgo_lite_redirect(url: &str, html: &str) -> Option<String> {
@@ -323,27 +286,27 @@ fn submit_form(
                     request_id: 0,
                     url: url.clone(),
                     title: url,
-                    body: html,
+                    render: RenderSnapshot::text(html),
                     status: format!("HTTP {status} · Text response"),
                     forms: Vec::new(),
-                    links: Vec::new(),
-                    appearance: render::Appearance::default(),
                     cache_seconds: 0,
                     downloadable: false,
                 });
             }
-            let document = parse_bounded_document(&html)?;
+            let document = parse_bounded_document(&html, Cancellation::never())?;
             let title = document_title(&document).unwrap_or_else(|| url.clone());
             let (body, appearance, links) = render::render_document(&document, &url);
             let forms = forms::parse_document(&document, &url);
             Ok(Page {
                 request_id: 0,
-                links,
                 url,
                 title,
-                body,
+                render: Arc::new(RenderSnapshot {
+                    body,
+                    links,
+                    appearance,
+                }),
                 forms,
-                appearance,
                 cache_seconds: 0,
                 downloadable: false,
                 status: format!("HTTP {status} · form submitted"),
@@ -351,35 +314,6 @@ fn submit_form(
         }
         Err(message) => Err(message),
     }
-}
-
-fn parse_bounded_document(html: &str) -> Result<Html, &'static str> {
-    const MARKUP_LIMIT: usize = 50_000;
-    // Tiny tags can expand into many heap nodes even in a bounded transfer.
-    // Count potential markup before allocating the HTML tree.
-    if html
-        .bytes()
-        .filter(|&byte| byte == b'<')
-        .nth(MARKUP_LIMIT)
-        .is_some()
-    {
-        return Err("HTML exceeds the document markup budget");
-    }
-    Ok(Html::parse_document(html))
-}
-
-fn document_base(doc: &Html, url: &str) -> Option<Url> {
-    let url = Url::parse(url).ok().filter(network::safe_url)?;
-    let base = doc
-        .select(&Selector::parse("base[href]").unwrap())
-        .next()
-        .and_then(|element| {
-            let href = element.value().attr("href")?;
-            // One oversized base would otherwise be copied into every form and link.
-            (href.len() <= 8192).then(|| url.join(href).ok()).flatten()
-        })
-        .filter(|base| base.as_str().len() <= 8192 && network::safe_url(base));
-    Some(base.unwrap_or(url))
 }
 
 #[cfg(test)]
@@ -398,7 +332,7 @@ fn document_title(doc: &Html) -> Option<String> {
 }
 #[cfg(test)]
 fn plain_text(html: &str) -> String {
-    render::render(html).0
+    render::render_document(&Html::parse_document(html), "").0
 }
 
 type FormSubmit = Rc<dyn Fn(forms::Form, Option<usize>)>;
@@ -885,6 +819,10 @@ fn main() {
     }
     let public_cache = args.iter().any(|arg| arg == "--public-cache");
     let experimental = args.iter().any(|arg| arg == "--experimental-js");
+    let mut first_render_started = args
+        .iter()
+        .any(|arg| arg == "--measure-render")
+        .then(std::time::Instant::now);
     let initial_address = args
         .iter()
         .filter_map(|arg| arg.to_str())
@@ -997,14 +935,20 @@ fn main() {
             let mut page = match job {
                 Job::Reload(input) => {
                     cache.clear();
-                    fetch(input)
+                    match fetch(input) {
+                        Ok(page) => page,
+                        Err(Cancelled) => continue,
+                    }
                 }
                 Job::Navigate(input) => {
                     // Resolve once so the cache key and requested address stay identical.
                     let key = unwrap_search_redirect(&resolve_address(&input));
                     if !public_cache || !cookies.allows_cache() {
                         cache.clear();
-                        fetch(key)
+                        match fetch(key) {
+                            Ok(page) => page,
+                            Err(Cancelled) => continue,
+                        }
                     } else {
                         cache.retain(|_, (expires, _)| *expires > std::time::Instant::now());
                         if let Some((_, page)) = cache.get(&key) {
@@ -1012,7 +956,12 @@ fn main() {
                             p.status.push_str(" · cached");
                             p
                         } else {
-                            let p = fetch(key.clone());
+                            let Ok(p) = fetch(key.clone()) else {
+                                continue;
+                            };
+                            if worker_counter.load(Ordering::SeqCst) > id {
+                                continue;
+                            }
                             if p.cache_seconds > 0 && cookies.allows_cache() {
                                 if cache.len() >= 8 {
                                     cache.clear();
@@ -1148,7 +1097,7 @@ fn main() {
             }
         });
     }
-    let link_targets = Rc::new(RefCell::new(Vec::<render::Link>::new()));
+    let current_render = Rc::new(RefCell::new(Arc::new(RenderSnapshot::default())));
     let mut styles = TextBuffer::default();
     let navigate = {
         let enqueue = enqueue.clone();
@@ -1201,7 +1150,7 @@ fn main() {
         });
     }
     {
-        let targets = link_targets.clone();
+        let current_render = current_render.clone();
         let navigate = navigate.clone();
         let text = buffer.clone();
         display.handle(move |display, event| {
@@ -1212,7 +1161,8 @@ fn main() {
             let x = app::event_x();
             let y = app::event_y();
             let pos = display.xy_to_position(x, y, PositionType::Character);
-            let targets = targets.borrow();
+            let render = current_render.borrow();
+            let targets = &render.links;
             let index = targets.partition_point(|link| link.bytes.end <= pos.max(0) as usize);
             let Some(link) = targets
                 .get(index)
@@ -1339,22 +1289,22 @@ fn main() {
                 status.set_label(&page.status);
                 address.set_value(&page.url);
                 win.set_label(&format!("{} — Aster Browser", page.title));
-                let fg = page.appearance.foreground.unwrap_or((0, 0, 0));
-                let bg = page.appearance.background.unwrap_or((255, 255, 255));
+                let fg = page.render.appearance.foreground.unwrap_or((0, 0, 0));
+                let bg = page.render.appearance.background.unwrap_or((255, 255, 255));
                 display.set_text_color(Color::from_rgb(fg.0, fg.1, fg.2));
                 display.set_color(Color::from_rgb(bg.0, bg.1, bg.2));
-                display.set_text_size(page.appearance.size.unwrap_or(15));
+                display.set_text_size(page.render.appearance.size.unwrap_or(15));
                 if page.downloadable {
                     download.show();
                 } else {
                     download.hide();
                 }
                 toolbar.recalc();
-                let mut markers = vec![b'A'; page.body.len()];
-                for link in &page.links {
+                let mut markers = vec![b'A'; page.render.body.len()];
+                for link in &page.render.links {
                     markers[link.bytes.clone()].fill(b'B');
                 }
-                *link_targets.borrow_mut() = page.links;
+                *current_render.borrow_mut() = page.render.clone();
                 // Clear old text before changing the shared, byte-indexed style buffer.
                 buffer.set_text("");
                 styles.set_text(std::str::from_utf8(&markers).expect("ASCII style markers"));
@@ -1376,9 +1326,17 @@ fn main() {
                     ..normal
                 };
                 display.set_highlight_data_ext(styles.clone(), vec![normal, link]);
-                buffer.set_text(&page.body);
+                buffer.set_text(&page.render.body);
                 buffer.unselect();
                 display.scroll(0, 0);
+                if let Some(started) = first_render_started.take() {
+                    // Flush the actual document paint before reporting the local metric.
+                    app::flush();
+                    eprintln!(
+                        "ASTER_FIRST_RENDER_MS={:.2}",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
             }
         }
     }
@@ -1388,9 +1346,32 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
+    fn history_shares_render_data_but_scrubs_form_secrets() {
+        let page = Page {
+            request_id: 1,
+            url: "https://example.org/".into(),
+            title: "Example".into(),
+            render: RenderSnapshot::text("Same body".into()),
+            status: "Loaded".into(),
+            forms: forms::parse_document(
+                &Html::parse_document("<form><input type=password name=pass value=secret></form>"),
+                "https://example.org/",
+            ),
+            cache_seconds: 0,
+            downloadable: false,
+        };
+        let cached = page.clone();
+        let saved = history_snapshot(&page);
+        assert!(Arc::ptr_eq(&page.render, &cached.render));
+        assert!(Arc::ptr_eq(&page.render, &saved.render));
+        assert_eq!(page.forms[0].controls[0].value, "secret");
+        assert!(saved.forms[0].controls[0].value.is_empty());
+    }
+
+    #[test]
     fn dense_markup_is_rejected_before_building_a_tree() {
-        assert!(parse_bounded_document(&"<p>".repeat(50_001)).is_err());
-        assert!(parse_bounded_document("<p>Normal document</p>").is_ok());
+        assert!(parse_bounded_document(&"<p>".repeat(50_001), Cancellation::never()).is_err());
+        assert!(parse_bounded_document("<p>Normal document</p>", Cancellation::never()).is_ok());
     }
 
     #[test]

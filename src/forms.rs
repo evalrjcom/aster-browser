@@ -1,4 +1,5 @@
 //! Basic non-JavaScript HTML form support. Not a complete HTML Living Standard implementation.
+use crate::cancel::{Cancellation, Cancelled};
 use scraper::{ElementRef, Html, Selector};
 use std::io::Read;
 use url::Url;
@@ -61,28 +62,47 @@ pub fn parse(html: &str, base: &str) -> Vec<Form> {
     parse_document(&Html::parse_document(html), base)
 }
 pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
-    let form_sel = Selector::parse("form").unwrap();
-    let control_sel = Selector::parse("input,textarea,select,button").unwrap();
+    parse_cancellable(document, base, Cancellation::never()).expect("uncancellable form parsing")
+}
+
+pub fn parse_cancellable(
+    document: &Html,
+    base: &str,
+    cancel: Cancellation<'_>,
+) -> Result<Vec<Form>, Cancelled> {
     let option_sel = Selector::parse("option").unwrap();
-    let controls_in_document: Vec<_> = document.select(&control_sel).take(4097).collect();
-    if controls_in_document.len() > 4096 {
-        return Vec::new();
-    }
-    let id_selector = Selector::parse("[id]").unwrap();
+    let mut form_elements = Vec::new();
+    let mut controls_in_document = Vec::new();
     let mut owners = std::collections::HashMap::new();
-    for element in document.select(&id_selector) {
-        owners
-            .entry(element.value().id().unwrap_or_default())
-            .or_insert(element.id());
-    }
     let mut labels = std::collections::HashMap::new();
-    for element in document.select(&Selector::parse("label[for]").unwrap()) {
-        if let Some(id) = element.value().attr("for") {
-            labels.entry(id).or_insert(element);
+    // One traversal gathers form metadata and checks the signal even between
+    // isolated matches in a large document.
+    for node in document.root_element().descendants() {
+        cancel.check()?;
+        let Some(element) = ElementRef::wrap(node) else {
+            continue;
+        };
+        if let Some(id) = element.value().id() {
+            owners.entry(id).or_insert(element.id());
+        }
+        match element.value().name() {
+            "form" if form_elements.len() < 16 => form_elements.push(element),
+            "input" | "textarea" | "select" | "button" => {
+                if controls_in_document.len() == 4096 {
+                    return Ok(Vec::new());
+                }
+                controls_in_document.push(element);
+            }
+            "label" => {
+                if let Some(id) = element.value().attr("for") {
+                    labels.entry(id).or_insert(element);
+                }
+            }
+            _ => {}
         }
     }
     let base_url = Url::parse(base).ok();
-    let effective_base = crate::document_base(document, base);
+    let effective_base = crate::document::document_base(document, base);
     let resolve_action = |action: &str| {
         let url = if action.is_empty() {
             base_url.clone()
@@ -100,7 +120,8 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
     let mut forms = Vec::new();
     let mut widgets_left = 512;
     // Budget widgets per document so multiple selects cannot exhaust native resources.
-    for form in document.select(&form_sel).take(16) {
+    for form in form_elements {
+        cancel.check()?;
         let mut over_budget = false;
         let action = resolve_action(form.value().attr("action").unwrap_or_default());
         let method = if attr(&form, "method").eq_ignore_ascii_case("post") {
@@ -120,6 +141,7 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
         let mut controls = Vec::new();
         // HTML associates controls with their explicit form owner or nearest enclosing form.
         for &el in &controls_in_document {
+            cancel.check()?;
             let owns = if let Some(owner) = el.value().attr("form") {
                 !owner.is_empty() && owners.get(owner) == Some(&form.id())
             } else {
@@ -172,6 +194,7 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
             }
             if kind == "select" {
                 for (i, opt) in el.select(&option_sel).take(129).enumerate() {
+                    cancel.check()?;
                     if i >= 128 {
                         over_budget = true;
                         break;
@@ -329,7 +352,8 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
             controls,
         });
     }
-    forms
+    cancel.check()?;
+    Ok(forms)
 }
 pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> {
     let mut result = Vec::new();
@@ -480,6 +504,26 @@ fn wire_line_endings(value: &mut String) {
     *value = normalized;
 }
 
+/// Prepare successful HTML form fields for any form encoding without I/O.
+pub fn wire_fields(form: &Form, selected: Option<usize>) -> Result<Vec<(String, String)>, String> {
+    let mut fields = pairs(form, selected);
+    // HTML normalizes field names and values to CRLF when serializing them,
+    // independently of the editor's platform line endings.
+    for (name, value) in &mut fields {
+        wire_line_endings(name);
+        wire_line_endings(value);
+    }
+    if fields
+        .iter()
+        .map(|(name, value)| name.len() + value.len())
+        .sum::<usize>()
+        > 2 * 1024 * 1024
+    {
+        return Err("Form fields exceed 2 MiB".into());
+    }
+    Ok(fields)
+}
+
 fn open_upload(path: &std::path::Path) -> Result<std::fs::File, String> {
     const ERROR: &str = "Upload selection is no longer a regular file";
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -534,21 +578,7 @@ pub fn submit(
         return Err("File uploads require same-origin HTTPS multipart POST".into());
     }
     validate_credentials(form, &url)?;
-    let mut fields = pairs(form, submit_index);
-    // HTML normalizes field names and values to CRLF when serializing them,
-    // independently of the editor's platform line endings.
-    for (name, value) in &mut fields {
-        wire_line_endings(name);
-        wire_line_endings(value);
-    }
-    if fields
-        .iter()
-        .map(|(name, value)| name.len() + value.len())
-        .sum::<usize>()
-        > 2 * 1024 * 1024
-    {
-        return Err("Form fields exceed 2 MiB".into());
-    }
+    let fields = wire_fields(form, submit_index)?;
     let response = if form.method == "POST" {
         if form.enctype.starts_with("multipart/form-data") {
             let mut multipart = reqwest::blocking::multipart::Form::new();
@@ -739,6 +769,24 @@ mod audit_tests {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+
+    #[test]
+    fn form_metadata_scan_can_be_cancelled() {
+        let doc = Html::parse_document(&format!(
+            "{}<form><input name=q></form>",
+            "<p>text</p>".repeat(100)
+        ));
+        let checks = std::cell::Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 10
+        };
+        assert!(matches!(
+            parse_cancellable(&doc, "https://example.org/", Cancellation::new(&stop)),
+            Err(Cancelled)
+        ));
+        assert_eq!(checks.get(), 10);
+    }
 
     #[test]
     fn distinct_options_with_equal_values_stay_distinct() {

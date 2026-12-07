@@ -38,6 +38,7 @@ dependencies = [
  "cssparser",
  "encoding_rs",
  "fltk",
+ "html5ever",
  "libc",
  "mime",
  "psl",

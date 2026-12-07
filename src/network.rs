@@ -407,7 +407,7 @@ fn plausibly_text(bytes: &[u8]) -> bool {
         && std::str::from_utf8(bytes).is_ok()
 }
 
-fn decode_bytes(bytes: &[u8], mime: Option<&mime::Mime>) -> Result<String, String> {
+pub fn decode_bytes(bytes: &[u8], mime: Option<&mime::Mime>) -> Result<String, String> {
     let declared = mime
         .and_then(|mime| mime.get_param(mime::CHARSET))
         .and_then(|charset| encoding_rs::Encoding::for_label(charset.as_str().as_bytes()));

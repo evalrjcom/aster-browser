@@ -35,6 +35,20 @@ jobs:
         run: cargo build --locked --release
       - name: Exercise the native browser on a loopback site
         run: xvfb-run -a -s "-screen 0 1200x900x24" python3 tests/gui_smoke.py target/release/aster-browser
+      - name: Measure first render and peak memory
+        shell: bash
+        run: |
+          xvfb-run -a -s "-screen 0 1200x900x24" python3 tests/performance.py target/release/aster-browser --runs 1 > aster-performance.json
+          {
+            printf '%s\n' '### Cached-page benchmark' '```json'
+            cat aster-performance.json
+            printf '%s\n' '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aster-performance-linux
+          path: aster-performance.json
+          if-no-files-found: error
       - name: Package Linux binary
         run: |
           tar -czf aster-browser-linux-x64.tar.gz -C target/release aster-browser -C "$GITHUB_WORKSPACE" README.md README-build.md CHANGELOG.md

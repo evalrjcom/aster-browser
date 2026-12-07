@@ -1,5 +1,6 @@
 //! Experimental per-document QuickJS-NG runtime.
 //! No host filesystem, sockets, modules, cookies, or privileged callbacks are exposed.
+use aster_browser::cancel::Cancellation;
 use rquickjs::{Context, Function, Object, Persistent, Runtime};
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value as Json};
@@ -10,14 +11,20 @@ use std::{
     thread,
 };
 
-fn tree(el: ElementRef<'_>, depth: usize, budget: &mut usize) -> Json {
+fn tree(
+    el: ElementRef<'_>,
+    depth: usize,
+    budget: &mut usize,
+    cancel: Cancellation<'_>,
+) -> Result<Json, String> {
+    cancel.check().map_err(|_| "Navigation cancelled")?;
     if depth > 48 || *budget == 0 {
-        return json!(null);
+        return Ok(json!(null));
     }
     *budget -= 1;
     let tag = el.value().name();
     if matches!(tag, "script" | "style" | "template" | "svg") {
-        return json!(null);
+        return Ok(json!(null));
     }
     let attrs = el
         .value()
@@ -30,13 +37,15 @@ fn tree(el: ElementRef<'_>, depth: usize, budget: &mut usize) -> Json {
             break;
         }
         if let Some(e) = ElementRef::wrap(child) {
-            children.push(tree(e, depth + 1, budget));
+            children.push(tree(e, depth + 1, budget, cancel)?);
         } else if let Some(t) = child.value().as_text() {
             *budget -= 1;
             children.push(json!(t.to_string()));
         }
     }
-    json!({"tag":tag,"attrs":attrs,"children":children,"hidden":el.value().attr("hidden").is_some()})
+    Ok(
+        json!({"tag":tag,"attrs":attrs,"children":children,"hidden":el.value().attr("hidden").is_some()}),
+    )
 }
 
 const BOOTSTRAP: &str = r#"
@@ -116,7 +125,7 @@ const BOOTSTRAP: &str = r#"
 })
 "#;
 
-fn prepare(doc: &Html, title: &str) -> Result<Option<Json>, String> {
+fn prepare(doc: &Html, title: &str, cancel: Cancellation<'_>) -> Result<Option<Json>, String> {
     // Conservative CSP handling: skip scripts if any document CSP is declared.
     if doc
         .select(&Selector::parse("meta[http-equiv]").unwrap())
@@ -155,7 +164,7 @@ fn prepare(doc: &Html, title: &str) -> Result<Option<Json>, String> {
         .next()
         .ok_or("No document body")?;
     let mut budget = 8000;
-    let raw = tree(body, 0, &mut budget);
+    let raw = tree(body, 0, &mut budget, cancel)?;
     // AUDIT: limit the serialized DOM transferred to the engine.
     if raw.to_string().len() > 2 * 1024 * 1024 {
         return Err("DOM budget exceeded".into());
@@ -237,8 +246,12 @@ fn execute(input: Json) -> Result<Option<(String, Option<String>)>, String> {
 }
 
 // Production JS is executed in a short-lived child, never in the GUI/network process.
-pub fn run_isolated(doc: &Html, title: &str) -> Result<Option<(String, Option<String>)>, String> {
-    let Some(input) = prepare(doc, title)? else {
+pub fn run_isolated(
+    doc: &Html,
+    title: &str,
+    cancel: Cancellation<'_>,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let Some(input) = prepare(doc, title, cancel)? else {
         return Ok(None);
     };
     let bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
@@ -261,6 +274,7 @@ pub fn run_isolated(doc: &Html, title: &str) -> Result<Option<(String, Option<St
             command.env("SystemRoot", root);
         }
     }
+    cancel.check().map_err(|_| "Navigation cancelled")?;
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().ok_or("No worker stdin")?;
     let stdout = child.stdout.take().ok_or("No worker stdout")?;
@@ -276,7 +290,9 @@ pub fn run_isolated(doc: &Html, title: &str) -> Result<Option<(String, Option<St
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline && !cancel.is_cancelled() => {
+                thread::sleep(Duration::from_millis(10));
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -289,6 +305,7 @@ pub fn run_isolated(doc: &Html, title: &str) -> Result<Option<(String, Option<St
         .join()
         .map_err(|_| "Worker output thread failed")?
         .map_err(|e| e.to_string())?;
+    cancel.check().map_err(|_| "Navigation cancelled")?;
     if status.is_none_or(|s| !s.success()) {
         return Err("JavaScript worker failed or timed out".into());
     }
@@ -318,7 +335,7 @@ pub fn worker_main() -> Result<(), String> {
 }
 #[cfg(test)]
 fn run_inline(html: &str, title: &str) -> Result<Option<(String, Option<String>)>, String> {
-    match prepare(&Html::parse_document(html), title)? {
+    match prepare(&Html::parse_document(html), title, Cancellation::never())? {
         Some(input) => execute(input),
         None => Ok(None),
     }

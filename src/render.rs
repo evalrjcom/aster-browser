@@ -1,5 +1,8 @@
 //! Compact HTML and CSS rendering for the native text view.
-use crate::css::{self, Cascade, Property, Value};
+use crate::{
+    cancel::{Cancellation, Cancelled},
+    css::{self, Cascade, Property, Value},
+};
 use scraper::{ElementRef, Html, Selector};
 use std::collections::HashMap;
 use std::{ops::Range, sync::Arc};
@@ -67,10 +70,18 @@ impl DocumentText {
         }
     }
 
-    fn append(&mut self, value: &str, link: Option<&Arc<str>>) {
+    fn append(
+        &mut self,
+        value: &str,
+        link: Option<&Arc<str>>,
+        cancel: Cancellation<'_>,
+    ) -> Result<(), Cancelled> {
         const LIMIT: usize = 2 * 1024 * 1024;
         let start = self.text.len();
-        for ch in value.chars() {
+        for (index, ch) in value.chars().enumerate() {
+            if index.is_multiple_of(1024) {
+                cancel.check()?;
+            }
             if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{c}') {
                 self.pending_space = !self.text.is_empty() && !self.text.ends_with('\n');
                 continue;
@@ -90,7 +101,7 @@ impl DocumentText {
             if let Some(last) = self.links.last_mut() {
                 if last.bytes.end == start && Arc::ptr_eq(&last.target, target) {
                     last.bytes.end = end;
-                    return;
+                    return Ok(());
                 }
             }
             if self.links.len() < 2048 {
@@ -101,6 +112,7 @@ impl DocumentText {
                 });
             }
         }
+        Ok(())
     }
 
     fn visit(
@@ -109,18 +121,20 @@ impl DocumentText {
         style_for: &impl Fn(ElementRef<'_>) -> Cascade,
         base: Option<&Url>,
         parent: Visit<'_>,
-    ) {
+        cancel: Cancellation<'_>,
+    ) -> Result<(), Cancelled> {
+        cancel.check()?;
         let tag = element.value().name();
         if matches!(
             tag,
             "script" | "style" | "head" | "svg" | "select" | "template" | "textarea" | "button"
         ) || element.value().attr("hidden").is_some()
         {
-            return;
+            return Ok(());
         }
         let style = style_for(element);
         if style.get(Property::Display) == Some(Value::Visible(false)) {
-            return;
+            return Ok(());
         }
         let visible = match style.get(Property::Visibility) {
             Some(Value::Visible(visible)) => visible,
@@ -136,7 +150,9 @@ impl DocumentText {
                     return None;
                 }
                 let url = base?.join(href).ok().filter(crate::network::safe_url)?;
-                Some(Arc::from(crate::unwrap_search_redirect(url.as_str())))
+                Some(Arc::from(crate::address::unwrap_search_redirect(
+                    url.as_str(),
+                )))
             })
             .flatten();
         let link = if tag == "a" {
@@ -169,25 +185,25 @@ impl DocumentText {
         if visible {
             match tag {
                 "li" if parent.ordinal.is_some() => {
-                    self.append(&format!("{}. ", parent.ordinal.unwrap()), None)
+                    self.append(&format!("{}. ", parent.ordinal.unwrap()), None, cancel)?
                 }
                 "li" if element
                     .parent()
                     .and_then(ElementRef::wrap)
                     .is_some_and(|p| p.value().name() == "ul") =>
                 {
-                    self.append("• ", None)
+                    self.append("• ", None, cancel)?
                 }
                 "img" => {
                     if let Some(alt) = element.value().attr("alt").filter(|v| !v.trim().is_empty())
                     {
-                        self.append("[Image: ", link);
-                        self.append(alt, link);
-                        self.append("] ", link);
+                        self.append("[Image: ", link, cancel)?;
+                        self.append(alt, link, cancel)?;
+                        self.append("] ", link, cancel)?;
                     }
                 }
                 "td" | "th" if !self.text.ends_with('\n') && !self.text.is_empty() => {
-                    self.append(" | ", None)
+                    self.append(" | ", None, cancel)?
                 }
                 _ => {}
             }
@@ -198,6 +214,7 @@ impl DocumentText {
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(1);
         for child in element.children() {
+            cancel.check()?;
             if self.limited || self.remaining == 0 {
                 self.limited = true;
                 break;
@@ -225,16 +242,18 @@ impl DocumentText {
                         depth: parent.depth + 1,
                         ordinal: number,
                     },
-                );
+                    cancel,
+                )?;
             } else if visible {
                 if let Some(value) = child.value().as_text() {
-                    self.append(value, link);
+                    self.append(value, link, cancel)?;
                 }
             }
         }
         if block {
             self.newline();
         }
+        Ok(())
     }
 }
 
@@ -245,8 +264,17 @@ pub fn render(html: &str) -> (String, Appearance) {
 }
 
 pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>) {
+    render_cancellable(doc, url, Cancellation::never()).expect("uncancellable render")
+}
+
+pub fn render_cancellable(
+    doc: &Html,
+    url: &str,
+    cancel: Cancellation<'_>,
+) -> Result<(String, Appearance, Vec<Link>), Cancelled> {
+    cancel.check()?;
     let Some(body) = doc.select(&Selector::parse("body").unwrap()).next() else {
-        return (String::new(), Appearance::default(), Vec::new());
+        return Ok((String::new(), Appearance::default(), Vec::new()));
     };
     let mut cascades = HashMap::<_, Cascade>::new();
     let mut rules_left = 256usize;
@@ -256,6 +284,7 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
     let mut candidates_left = 1_000_000usize;
     // Bounded author stylesheet rules, ranked by supported selector specificity.
     for sheet in doc.select(&Selector::parse("style").unwrap()).take(16) {
+        cancel.check()?;
         // Apply stylesheets for this screen viewport. Complex media conditions
         // require viewport-aware style invalidation and are skipped for now.
         if sheet.value().attr("media").is_some_and(|media| {
@@ -288,6 +317,9 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
                 let mut caches = selectors::matching::SelectorCaches::default();
                 let mut context = css::matching_context(&mut caches);
                 for candidate in doc.root_element().descendants().take(candidates_left) {
+                    if candidates_left.is_multiple_of(64) {
+                        cancel.check()?;
+                    }
                     candidates_left -= 1;
                     if let Some(element) = ElementRef::wrap(candidate).filter(|element| {
                         selectors::matching::matches_selector(
@@ -332,7 +364,7 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
     );
     // The text viewport paints the body background, falling back to the root background.
     page_appearance.background = page_appearance.background.or(root_appearance.background);
-    let base = crate::document_base(doc, url);
+    let base = crate::document::document_base(doc, url);
     let mut rendered = DocumentText {
         remaining: 100_000,
         ..DocumentText::default()
@@ -351,7 +383,8 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
                 depth: 0,
                 ordinal: None,
             },
-        );
+            cancel,
+        )?;
     }
     if rendered.limited {
         rendered.newline();
@@ -359,12 +392,33 @@ pub fn render_document(doc: &Html, url: &str) -> (String, Appearance, Vec<Link>)
     } else if rendered.text.ends_with('\n') {
         rendered.text.pop();
     }
-    (rendered.text, page_appearance, rendered.links)
+    cancel.check()?;
+    Ok((rendered.text, page_appearance, rendered.links))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stylesheet_matching_and_document_text_can_be_cancelled() {
+        for prefix in ["", "<style>main p { color: red }</style>"] {
+            let doc = Html::parse_document(&format!(
+                "{prefix}<main>{}</main>",
+                "<p>text</p>".repeat(1024)
+            ));
+            let checks = std::cell::Cell::new(0);
+            let stop = || {
+                checks.set(checks.get() + 1);
+                checks.get() == 8
+            };
+            assert!(matches!(
+                render_cancellable(&doc, "", Cancellation::new(&stop)),
+                Err(Cancelled)
+            ));
+            assert_eq!(checks.get(), 8);
+        }
+    }
+
     #[test]
     fn css_hidden_and_color() {
         let (text,style)=render("<style>.hide {display:none} body {color:#123456;font-size:18px}</style><p>Visible &amp; readable</p><p class=hide>Secret</p>");
