@@ -8,6 +8,10 @@ use std::{
 };
 
 fn server() -> (String, thread::JoinHandle<String>) {
+    server_with_response(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\n<p>OK</p>")
+}
+
+fn server_with_response(response: &'static [u8]) -> (String, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -52,7 +56,7 @@ fn server() -> (String, thread::JoinHandle<String>) {
             }
             assert!(bytes.len() < 65536);
         }
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\n<p>OK</p>").unwrap();
+        stream.write_all(response).unwrap();
         String::from_utf8_lossy(&bytes).into_owned()
     });
     (url, worker)
@@ -82,6 +86,51 @@ fn submits_post_to_loopback() {
     let req = worker.join().unwrap();
     assert!(req.starts_with("POST / HTTP/1.1"));
     assert!(req.contains("q=rust+%26+fltk&mode=lite"));
+}
+
+#[test]
+fn textarea_line_endings_are_serialized_as_crlf() {
+    let (url, worker) = server();
+    let mut form = forms::parse(
+        "<form method=post><textarea name=q></textarea></form>",
+        &url,
+    )
+    .remove(0);
+    form.controls[0].value = "one\ntwo\rthree\r\nfour".into();
+    forms::submit(&network::create_client().unwrap(), &form, None).unwrap();
+    let request = worker.join().unwrap();
+    assert!(request.ends_with("q=one%0D%0Atwo%0D%0Athree%0D%0Afour"));
+}
+
+#[test]
+fn navigation_cookie_is_shared_with_explicit_requests() {
+    use std::sync::{atomic::AtomicU64, Arc};
+    let (origin, first) = server_with_response(b"HTTP/1.1 200 OK\r\nSet-Cookie: aster=session; Path=/\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\n<p>OK</p>");
+    let jar = Arc::new(crate::cookies::SessionCookies::default());
+    let (blocking, client) = network::create_clients(jar.clone()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    network::navigate(
+        &runtime,
+        &client,
+        url::Url::parse(&origin).unwrap(),
+        &AtomicU64::new(1),
+        1,
+    )
+    .unwrap();
+    first.join().unwrap();
+    assert!(!jar.allows_cache());
+
+    let (origin, second) = server();
+    let form = forms::parse("<form><input name=q value=test></form>", &origin).remove(0);
+    forms::submit(&blocking, &form, None).unwrap();
+    assert!(second
+        .join()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("\r\ncookie: aster=session\r\n"));
 }
 
 // A loopback fixture holds a request open until the navigation generation changes.

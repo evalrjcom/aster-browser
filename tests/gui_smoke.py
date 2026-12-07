@@ -18,7 +18,9 @@ import urllib.parse
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
-            title, body = "Aster smoke home", "<a href='/next'>Open next page</a>"
+            title = "Aster smoke home"
+            body = ("<a href='/next'>Open next page</a>"
+                    "<script>document.title = 'Aster smoke revised home';</script>")
         elif self.path == "/next":
             self.server.visits += 1
             title = f"Aster smoke next {self.server.visits}"
@@ -33,6 +35,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             title = "Aster smoke form"
             body = ("<form action='/result'><input name=q value=original>"
                     "<button type=reset>Reset</button><button>Send</button></form>")
+        elif self.path == "/choice":
+            title = "Aster smoke choice"
+            body = ("<form action='/result'><select name=choice>"
+                    "<option value=a>A | B / C<option disabled value=blocked>Unavailable"
+                    "<option value=b>A | B / C</select><button>Send</button></form>")
         elif self.path.startswith("/result?"):
             self.server.form_query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             title, body = "Aster smoke submitted", "Submitted"
@@ -72,20 +79,20 @@ def main():
         server.visits = 0
         server.slow_started = threading.Event()
         server.slow_disconnected = threading.Event()
-        server.stop_response = threading.Event()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         env = dict(os.environ, NO_PROXY="127.0.0.1", no_proxy="127.0.0.1")
         browser = subprocess.Popen(
-            [str(Path(sys.argv[1]).resolve()), f"http://127.0.0.1:{server.server_port}/"],
+            [str(Path(sys.argv[1]).resolve()), "--experimental-js",
+             f"http://127.0.0.1:{server.server_port}/"],
             env=env,
         )
         try:
-            window = wait_for_window("Aster smoke home")
+            window = wait_for_window("Aster smoke revised home")
             click(window, 22, 64)
             wait_for_window("Aster smoke next 1")
             click(window, 32, 24)
-            wait_for_window("Aster smoke home")
+            wait_for_window("Aster smoke revised home")
             click(window, 108, 24)
             wait_for_window("Aster smoke next 1")
             assert server.visits == 1, "Forward should restore a snapshot"
@@ -96,7 +103,7 @@ def main():
             click(window, 260, 24)
             assert server.slow_disconnected.wait(timeout=5), "Stop did not close the active request"
             click(window, 32, 24)
-            wait_for_window("Aster smoke home")
+            wait_for_window("Aster smoke revised home")
             click(window, 108, 24)
             wait_for_window("Aster smoke next 2")
             click(window, 450, 24)
@@ -112,7 +119,17 @@ def main():
             xdotool("key", "Return")
             wait_for_window("Aster smoke submitted")
             assert server.form_query == {"q": ["original"]}, server.form_query
-            print("GUI smoke passed: inline links, history, Reload, Stop, Reset and Enter submission")
+            click(window, 450, 24)
+            xdotool("key", "ctrl+a")
+            xdotool("type", f"http://127.0.0.1:{server.server_port}/choice")
+            xdotool("key", "Return")
+            wait_for_window("Aster smoke choice")
+            click(window, 250, 88)  # Attempt to pick the disabled row first.
+            xdotool("key", "Down")  # Skip the disabled row to the duplicate label.
+            click(window, 250, 144)
+            wait_for_window("Aster smoke submitted")
+            assert server.form_query == {"choice": ["b"]}, server.form_query
+            print("GUI smoke passed: links after a JS title change, history, Reload, Stop, Reset, Enter, and select options")
         finally:
             browser.terminate()
             try:

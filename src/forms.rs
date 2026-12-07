@@ -9,7 +9,7 @@ pub struct Control {
     pub label: String,
     pub kind: String,
     pub value: String,
-    pub options: Vec<(String, String)>,
+    pub options: Vec<SelectOption>,
     pub checked: bool,
     pub disabled: bool,
     pub required: bool,
@@ -22,6 +22,13 @@ pub struct Control {
     pub enctype_override: Option<String>,
     pub no_validate: bool,
 }
+#[derive(Clone, Debug)]
+pub struct SelectOption {
+    pub value: String,
+    pub label: String,
+    pub disabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Form {
     pub action: String,
@@ -76,21 +83,26 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
     }
     let base_url = Url::parse(base).ok();
     let effective_base = crate::document_base(document, base);
+    let resolve_action = |action: &str| {
+        let url = if action.is_empty() {
+            base_url.clone()
+        } else if action.len() <= 8192 {
+            effective_base
+                .as_ref()
+                .and_then(|base| base.join(action).ok())
+        } else {
+            None
+        };
+        url.filter(|url| url.as_str().len() <= 8192)
+            .map(|url| url.to_string())
+            .unwrap_or_default()
+    };
     let mut forms = Vec::new();
     let mut widgets_left = 512;
     // Budget widgets per document so multiple selects cannot exhaust native resources.
     for form in document.select(&form_sel).take(16) {
         let mut over_budget = false;
-        let action_attr = attr(&form, "action");
-        let action = if action_attr.is_empty() {
-            base_url.clone()
-        } else {
-            effective_base
-                .as_ref()
-                .and_then(|u| u.join(&action_attr).ok())
-        }
-        .map(|u| u.to_string())
-        .unwrap_or_default();
+        let action = resolve_action(form.value().attr("action").unwrap_or_default());
         let method = if attr(&form, "method").eq_ignore_ascii_case("post") {
             "POST"
         } else {
@@ -126,10 +138,12 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
             let tag = el.value().name();
             let kind = if tag == "input" {
                 let t = attr(&el, "type").to_ascii_lowercase();
-                if t.is_empty() {
-                    "text".to_string()
-                } else {
-                    t
+                match t.as_str() {
+                    "hidden" | "text" | "search" | "tel" | "url" | "email" | "password"
+                    | "date" | "month" | "week" | "time" | "datetime-local" | "number"
+                    | "range" | "color" | "checkbox" | "radio" | "file" | "submit" | "image"
+                    | "reset" | "button" => t,
+                    _ => "text".to_owned(),
                 }
             } else if tag == "button" {
                 let t = attr(&el, "type").to_ascii_lowercase();
@@ -162,13 +176,15 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                         over_budget = true;
                         break;
                     }
-                    if opt.value().attr("disabled").is_some()
-                        || opt.ancestors().filter_map(ElementRef::wrap).any(|p| {
-                            p.value().name() == "optgroup" && p.value().attr("disabled").is_some()
-                        })
-                    {
-                        continue;
-                    }
+                    let disabled = opt.value().attr("disabled").is_some()
+                        || opt
+                            .ancestors()
+                            .filter_map(ElementRef::wrap)
+                            .take_while(|p| p.id() != el.id())
+                            .any(|p| {
+                                p.value().name() == "optgroup"
+                                    && p.value().attr("disabled").is_some()
+                            });
                     let text = opt.text().collect::<String>();
                     let val = opt.value().attr("value").unwrap_or(text.trim());
                     if val.len() > 16 * 1024 {
@@ -181,10 +197,23 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                         }
                         selected_options.push(options.len());
                     }
-                    options.push((val.to_owned(), text.trim().chars().take(256).collect()));
+                    options.push(SelectOption {
+                        value: val.to_owned(),
+                        label: text.trim().chars().take(256).collect(),
+                        disabled,
+                    });
                 }
-                if !multiple && selected_options.is_empty() && !options.is_empty() {
-                    selected_options.push(0);
+                if !multiple && selected_options.is_empty() {
+                    let size = el
+                        .value()
+                        .attr("size")
+                        .and_then(|raw| raw.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    if size <= 1 {
+                        if let Some(index) = options.iter().position(|option| !option.disabled) {
+                            selected_options.push(index);
+                        }
+                    }
                 }
             }
             if kind == "checkbox" || kind == "radio" {
@@ -224,6 +253,25 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                 over_budget = true;
                 break;
             }
+            // readonly only applies to text-entry controls. In particular it cannot
+            // turn off validation for a checkbox, select, or file input.
+            let readonly = el.value().attr("readonly").is_some()
+                && matches!(
+                    kind.as_str(),
+                    "text"
+                        | "search"
+                        | "tel"
+                        | "url"
+                        | "email"
+                        | "password"
+                        | "date"
+                        | "month"
+                        | "week"
+                        | "time"
+                        | "datetime-local"
+                        | "number"
+                        | "textarea"
+                );
             controls.push(Control {
                 name,
                 label: caption.trim().to_owned(),
@@ -236,18 +284,8 @@ pub fn parse_document(document: &Html, base: &str) -> Vec<Form> {
                 multiple,
                 selected_options,
                 file: None,
-                readonly: el.value().attr("readonly").is_some(),
-                action_override: el.value().attr("formaction").map(|v| {
-                    if v.is_empty() {
-                        base.to_owned()
-                    } else {
-                        effective_base
-                            .as_ref()
-                            .and_then(|u| u.join(v).ok())
-                            .map(|u| u.to_string())
-                            .unwrap_or_default()
-                    }
-                }),
+                readonly,
+                action_override: el.value().attr("formaction").map(resolve_action),
                 method_override: el.value().attr("formmethod").map(|v| {
                     if v.eq_ignore_ascii_case("post") {
                         "POST".into()
@@ -317,8 +355,10 @@ pub fn pairs(form: &Form, submit_index: Option<usize>) -> Vec<(String, String)> 
                     .options
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| control.selected_options.contains(index))
-                    .map(|(_, (value, _))| (control.name.clone(), value.clone())),
+                    .filter(|(index, option)| {
+                        !option.disabled && control.selected_options.contains(index)
+                    })
+                    .map(|(_, option)| (control.name.clone(), option.value.clone())),
             );
         } else {
             result.push((control.name.clone(), control.value.clone()));
@@ -364,12 +404,11 @@ pub fn validate(form: &Form, selected: Option<usize>) -> Result<(), String> {
                 .controls
                 .iter()
                 .any(|r| !r.disabled && r.kind == "radio" && r.name == c.name && r.checked),
-            "select" if c.multiple => !c.selected_options.is_empty(),
             "select" => c
                 .selected_options
-                .first()
-                .and_then(|i| c.options.get(*i))
-                .is_some_and(|(value, _)| !value.is_empty()),
+                .iter()
+                .filter_map(|i| c.options.get(*i))
+                .any(|option| !option.disabled && (c.multiple || !option.value.is_empty())),
             "file" => c.file.is_some(),
             _ => !c.value.is_empty(),
         };
@@ -420,6 +459,48 @@ fn validate_credentials(form: &Form, url: &Url) -> Result<(), String> {
     }
     Ok(())
 }
+fn wire_line_endings(value: &mut String) {
+    if !value.contains(['\r', '\n']) {
+        return;
+    }
+    let mut normalized = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                normalized.push_str("\r\n");
+            }
+            '\n' => normalized.push_str("\r\n"),
+            ch => normalized.push(ch),
+        }
+    }
+    *value = normalized;
+}
+
+fn open_upload(path: &std::path::Path) -> Result<std::fs::File, String> {
+    const ERROR: &str = "Upload selection is no longer a regular file";
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(ERROR.into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // A selected file could be replaced by a FIFO between inspection and open.
+        // Non-blocking open lets the descriptor check reject it without hanging.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(ERROR.into());
+    }
+    Ok(file)
+}
+
 pub fn submit(
     client: &reqwest::blocking::Client,
     form: &Form,
@@ -453,7 +534,13 @@ pub fn submit(
         return Err("File uploads require same-origin HTTPS multipart POST".into());
     }
     validate_credentials(form, &url)?;
-    let fields = pairs(form, submit_index);
+    let mut fields = pairs(form, submit_index);
+    // HTML normalizes field names and values to CRLF when serializing them,
+    // independently of the editor's platform line endings.
+    for (name, value) in &mut fields {
+        wire_line_endings(name);
+        wire_line_endings(value);
+    }
     if fields
         .iter()
         .map(|(name, value)| name.len() + value.len())
@@ -471,13 +558,7 @@ pub fn submit(
             // File picker paths are user-selected; read bounded bytes before submission.
             let mut total = 0usize;
             for (name, path) in uploads {
-                if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-                    return Err("Upload selection is no longer a regular file".into());
-                }
-                let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-                    return Err("Upload selection is no longer a regular file".into());
-                }
+                let mut file = open_upload(path)?;
                 let mut bytes = Vec::new();
                 (&mut file)
                     .take((8 * 1024 * 1024 - total + 1) as u64)
@@ -676,6 +757,41 @@ mod regression_tests {
             pairs(&forms[0], None),
             vec![("inside".into(), "yes".into())]
         );
+    }
+
+    #[test]
+    fn disabled_selected_placeholder_does_not_submit_an_unselected_value() {
+        let mut form = parse("<form><select name=team required><option selected disabled value=''>Choose<option value=a>A</select><input type=checkbox readonly required name=ok></form>", "https://example.org/").remove(0);
+        assert_eq!(form.controls[0].selected_options, [0]);
+        assert!(pairs(&form, None).is_empty());
+        assert!(validate(&form, None).is_err());
+        form.controls[0].selected_options = vec![1];
+        assert!(validate(&form, None).is_err());
+        form.controls[1].checked = true;
+        assert!(validate(&form, None).is_ok());
+    }
+
+    #[test]
+    fn unknown_input_types_keep_their_text_value() {
+        let form = parse(
+            "<form><input type=textarea name=x value=kept></form>",
+            "https://example.org/",
+        )
+        .remove(0);
+        assert_eq!(form.controls[0].kind, "text");
+        assert_eq!(pairs(&form, None), [("x".into(), "kept".into())]);
+    }
+
+    #[test]
+    fn upload_open_rejects_nonregular_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(open_upload(dir.path()).is_err());
+        let regular = dir.path().join("file");
+        std::fs::write(&regular, b"value").unwrap();
+        let mut opened = open_upload(&regular).unwrap();
+        let mut contents = String::new();
+        opened.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "value");
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod cookies;
 mod css;
 mod forms;
 mod history;
@@ -11,12 +12,12 @@ mod worker_sandbox;
 use base64::Engine as _;
 use fltk::{
     app,
+    browser::HoldBrowser,
     button::{Button, CheckButton},
     enums::{Align, CallbackTrigger, Color, Event, Font, Key},
     frame::Frame,
     group::{Flex, Scroll},
     input::{Input, MultilineInput, SecretInput},
-    menu::Choice,
     prelude::*,
     text::{PositionType, StyleTableEntryExt, TextAttr, TextBuffer, TextDisplay},
     window::Window,
@@ -182,29 +183,12 @@ fn normalize_duckduckgo(mut url: Url) -> Url {
 fn fetch_page(
     runtime: &tokio::runtime::Runtime,
     client: &reqwest::Client,
-    input: String,
-    counter: &AtomicU64,
-    id: u64,
-) -> Page {
-    fetch_page_inner(
-        runtime,
-        client,
-        unwrap_search_redirect(&resolve_address(&input)),
-        0,
-        counter,
-        id,
-    )
-}
-
-fn fetch_page_inner(
-    runtime: &tokio::runtime::Runtime,
-    client: &reqwest::Client,
-    input: String,
+    url: String,
     redirect_depth: u8,
     counter: &AtomicU64,
     id: u64,
+    experimental: bool,
 ) -> Page {
-    let url = unwrap_search_redirect(&resolve_address(&input));
     let error = |message: String| Page {
         request_id: 0,
         url: url.clone(),
@@ -217,6 +201,9 @@ fn fetch_page_inner(
         cache_seconds: 0,
         downloadable: false,
     };
+    if url.len() > 8192 {
+        return error("Address exceeds 8 KiB".into());
+    }
     let parsed = match Url::parse(&url) {
         Ok(u) => normalize_duckduckgo(u),
         Err(e) => return error(e.to_string()),
@@ -256,23 +243,27 @@ fn fetch_page_inner(
     }
     if redirect_depth == 0 {
         if let Some(target) = duckduckgo_lite_redirect(&final_url, &html) {
-            return fetch_page_inner(runtime, client, target, 1, counter, id);
+            return fetch_page(runtime, client, target, 1, counter, id, experimental);
         }
     }
     // Parse once; share the same HTML tree across title, renderer, forms, links and JS.
-    let document = Html::parse_document(&html);
+    let document = match parse_bounded_document(&html) {
+        Ok(document) => document,
+        Err(message) => return error(message.into()),
+    };
     let mut title = document_title(&document).unwrap_or_else(|| final_url.clone());
     let (mut body, appearance, mut links) = render::render_document(&document, &final_url);
     // Opt-in only: no external JS, and conservatively respect any declared CSP.
-    let experimental = std::env::args().any(|a| a == "--experimental-js");
     let mut js_status = "JavaScript off".to_owned();
     if experimental && !has_csp {
         match script::run_isolated(&document, &title) {
             Ok(Some((t, b))) => {
                 title = t;
-                body = b;
-                // The experimental worker returns replacement text without DOM offsets.
-                links.clear();
+                if let Some(text) = b {
+                    // Only body edits invalidate the original inline link offsets.
+                    body = text;
+                    links.clear();
+                }
                 js_status = "Experimental inline JS".into();
             }
             Ok(None) => {
@@ -341,7 +332,7 @@ fn submit_form(
                     downloadable: false,
                 });
             }
-            let document = Html::parse_document(&html);
+            let document = parse_bounded_document(&html)?;
             let title = document_title(&document).unwrap_or_else(|| url.clone());
             let (body, appearance, links) = render::render_document(&document, &url);
             let forms = forms::parse_document(&document, &url);
@@ -362,13 +353,32 @@ fn submit_form(
     }
 }
 
+fn parse_bounded_document(html: &str) -> Result<Html, &'static str> {
+    const MARKUP_LIMIT: usize = 50_000;
+    // Tiny tags can expand into many heap nodes even in a bounded transfer.
+    // Count potential markup before allocating the HTML tree.
+    if html
+        .bytes()
+        .filter(|&byte| byte == b'<')
+        .nth(MARKUP_LIMIT)
+        .is_some()
+    {
+        return Err("HTML exceeds the document markup budget");
+    }
+    Ok(Html::parse_document(html))
+}
+
 fn document_base(doc: &Html, url: &str) -> Option<Url> {
     let url = Url::parse(url).ok().filter(network::safe_url)?;
     let base = doc
         .select(&Selector::parse("base[href]").unwrap())
         .next()
-        .and_then(|element| url.join(element.value().attr("href")?).ok())
-        .filter(network::safe_url);
+        .and_then(|element| {
+            let href = element.value().attr("href")?;
+            // One oversized base would otherwise be copied into every form and link.
+            (href.len() <= 8192).then(|| url.join(href).ok()).flatten()
+        })
+        .filter(|base| base.as_str().len() <= 8192 && network::safe_url(base));
     Some(base.unwrap_or(url))
 }
 
@@ -406,11 +416,21 @@ fn bind_form_input<T: InputExt + WidgetBase>(
         widget.handle(move |w, event| {
             if event == Event::KeyDown && matches!(app::event_key(), Key::Enter | Key::KPEnter) {
                 state.borrow_mut().controls[index].value = w.value();
-                submit(state.borrow().clone(), selected);
+                let form = state.borrow().clone();
+                submit(form, selected);
                 return true;
             }
             false
         });
+    }
+}
+
+fn select_form_row(browser: &mut HoldBrowser, row: i32) {
+    if row > 0 {
+        browser.select(row);
+        browser.make_visible(row);
+    } else if browser.value() > 0 {
+        browser.deselect(browser.value());
     }
 }
 
@@ -548,7 +568,11 @@ fn render_forms(
                 }
                 let state = model.clone();
                 let send = submit.clone();
-                button.set_callback(move |_| send(state.borrow().clone(), Some(index)));
+                button.set_callback(move |_| {
+                    // Release the model borrow before a modal confirmation can pump GUI events.
+                    let form = state.borrow().clone();
+                    send(form, Some(index));
+                });
                 y += 34;
                 continue;
             }
@@ -577,14 +601,14 @@ fn render_forms(
                     }
                 }
                 "select" if control.multiple => {
-                    for (option_index, (_, label)) in control.options.iter().enumerate() {
+                    for (option_index, option) in control.options.iter().enumerate() {
                         let mut widget = CheckButton::new(wx, y, ww, 28, None);
-                        widget.set_label(label);
+                        widget.set_label(&option.label);
                         let initial = control.selected_options.contains(&option_index);
                         widget.set_value(initial);
                         let mut on_reset = widget.clone();
                         reset_widgets.push(Box::new(move || on_reset.set_value(initial)));
-                        if control.disabled {
+                        if control.disabled || option.disabled {
                             widget.deactivate();
                         }
                         let state = state.clone();
@@ -603,36 +627,77 @@ fn render_forms(
                     }
                 }
                 "select" => {
-                    let mut widget = Choice::new(wx, y, ww, 28, None);
-                    for (_, label) in &control.options {
-                        // add_choice interprets separators, so escape menu metacharacters.
-                        widget.add_choice(
-                            &label
-                                .replace('\\', "\\\\")
-                                .replace('|', "\\|")
-                                .replace('/', "\\/")
-                                .replace('&', "&&"),
-                        );
+                    // A list keeps one row per HTML option. FLTK's menu insertion
+                    // interprets labels as paths or shortcuts and merges duplicates.
+                    let mut widget = HoldBrowser::new(wx, y, ww, 64, None);
+                    widget.set_text_size(14);
+                    widget.set_format_char('\0');
+                    for option in &control.options {
+                        let mut label = option.label.replace(['\r', '\n', '\t'], " ");
+                        if option.disabled {
+                            label.push_str(" (unavailable)");
+                        }
+                        widget.add(&label);
                     }
-                    let selected = control.selected_options.first().map_or(-1, |i| *i as i32);
-                    widget.set_value(selected);
+                    let selected = control
+                        .selected_options
+                        .first()
+                        .map_or(0, |i| (*i + 1) as i32);
+                    select_form_row(&mut widget, selected);
                     let mut on_reset = widget.clone();
-                    reset_widgets.push(Box::new(move || {
-                        on_reset.set_value(selected);
-                    }));
+                    reset_widgets.push(Box::new(move || select_form_row(&mut on_reset, selected)));
                     if control.disabled {
                         widget.deactivate();
                     }
+                    widget.set_trigger(CallbackTrigger::Changed);
+                    let keyboard_state = state.clone();
+                    widget.handle(move |w, event| {
+                        if event != Event::KeyDown {
+                            return false;
+                        }
+                        let key = app::event_key();
+                        if !matches!(key, Key::Up | Key::Down) {
+                            return false;
+                        }
+                        let mut form = keyboard_state.borrow_mut();
+                        let c = &mut form.controls[index];
+                        let current = c.selected_options.first().copied();
+                        let mut enabled = c
+                            .options
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, option)| !option.disabled);
+                        let next = if key == Key::Up {
+                            enabled
+                                .rev()
+                                .find(|(i, _)| current.is_none_or(|current| *i < current))
+                        } else {
+                            enabled.find(|(i, _)| current.is_none_or(|current| *i > current))
+                        };
+                        if let Some((i, _)) = next {
+                            c.selected_options.clear();
+                            c.selected_options.push(i);
+                            select_form_row(w, (i + 1) as i32);
+                        }
+                        true
+                    });
                     widget.set_callback(move |w| {
                         let mut form = state.borrow_mut();
                         let c = &mut form.controls[index];
-                        c.selected_options.clear();
-                        if let Ok(i) = usize::try_from(w.value()) {
-                            if i < c.options.len() {
+                        let row = w.value();
+                        if let Ok(i) = usize::try_from(row - 1) {
+                            if c.options.get(i).is_some_and(|option| !option.disabled) {
+                                c.selected_options.clear();
                                 c.selected_options.push(i);
+                                return;
                             }
                         }
+                        select_form_row(
+                            w,
+                            c.selected_options.first().map_or(0, |i| (*i + 1) as i32),
+                        );
                     });
+                    y += 36;
                 }
                 "password" => {
                     let mut widget = SecretInput::new(wx, y, ww, 28, None);
@@ -754,7 +819,10 @@ fn render_forms(
                 "Submit",
             );
             let send = submit.clone();
-            button.set_callback(move |_| send(model.borrow().clone(), None));
+            button.set_callback(move |_| {
+                let form = model.borrow().clone();
+                send(form, None);
+            });
             y += 34;
         }
         y += 8;
@@ -808,16 +876,21 @@ fn history_snapshot(page: &Page) -> Page {
 }
 
 fn main() {
-    if std::env::args().any(|arg| arg == "--js-worker") {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == "--js-worker") {
         if script::worker_main().is_err() {
             std::process::exit(1);
         }
         return;
     }
-    let initial_address = std::env::args()
-        .skip(1)
+    let public_cache = args.iter().any(|arg| arg == "--public-cache");
+    let experimental = args.iter().any(|arg| arg == "--experimental-js");
+    let initial_address = args
+        .iter()
+        .filter_map(|arg| arg.to_str())
         .find(|arg| !arg.starts_with('-'))
-        .unwrap_or_else(|| "https://lite.duckduckgo.com/lite/".to_owned());
+        .unwrap_or("https://lite.duckduckgo.com/lite/")
+        .to_owned();
     let app = app::App::default();
     let mut win = Window::default()
         .with_size(1050, 740)
@@ -877,7 +950,7 @@ fn main() {
     let request_counter = std::sync::Arc::new(AtomicU64::new(0));
 
     // One worker and one queued request bound resource use.
-    let cookies = std::sync::Arc::new(network::SessionCookies::default());
+    let cookies = std::sync::Arc::new(cookies::SessionCookies::default());
     let (client, async_client) = match network::create_clients(cookies.clone()) {
         Ok(clients) => clients,
         Err(e) => {
@@ -900,7 +973,6 @@ fn main() {
     let worker_tx = tx.clone();
     let worker_wake = wake_tx;
     let worker_counter = request_counter.clone();
-    let public_cache = std::env::args().any(|a| a == "--public-cache");
     thread::spawn(move || {
         let mut cache = std::collections::HashMap::<String, (std::time::Instant, Page)>::new();
         while let Ok((id, job)) = job_rx.recv() {
@@ -911,24 +983,36 @@ fn main() {
             {
                 continue;
             }
+            let fetch = |url| {
+                fetch_page(
+                    &runtime,
+                    &async_client,
+                    url,
+                    0,
+                    &worker_counter,
+                    id,
+                    experimental,
+                )
+            };
             let mut page = match job {
                 Job::Reload(input) => {
                     cache.clear();
-                    fetch_page(&runtime, &async_client, input, &worker_counter, id)
+                    fetch(input)
                 }
                 Job::Navigate(input) => {
+                    // Resolve once so the cache key and requested address stay identical.
+                    let key = unwrap_search_redirect(&resolve_address(&input));
                     if !public_cache || !cookies.allows_cache() {
                         cache.clear();
-                        fetch_page(&runtime, &async_client, input, &worker_counter, id)
+                        fetch(key)
                     } else {
-                        let key = unwrap_search_redirect(&resolve_address(&input));
                         cache.retain(|_, (expires, _)| *expires > std::time::Instant::now());
                         if let Some((_, page)) = cache.get(&key) {
                             let mut p = page.clone();
                             p.status.push_str(" · cached");
                             p
                         } else {
-                            let p = fetch_page(&runtime, &async_client, input, &worker_counter, id);
+                            let p = fetch(key.clone());
                             if p.cache_seconds > 0 && cookies.allows_cache() {
                                 if cache.len() >= 8 {
                                     cache.clear();
@@ -1044,14 +1128,23 @@ fn main() {
     {
         let enqueue = enqueue.clone();
         let current_url = current_url.clone();
+        let activity = activity.clone();
+        let displayed_id = displayed_id.clone();
         download.set_callback(move |_| {
+            if activity.get() != Activity::Idle {
+                return;
+            }
+            let page = displayed_id.get();
+            let url = current_url.borrow().clone();
             let mut picker = fltk::dialog::NativeFileChooser::new(
                 fltk::dialog::NativeFileChooserType::BrowseSaveFile,
             );
             picker.show();
             let path = picker.filename();
-            if !path.as_os_str().is_empty() {
-                (enqueue.borrow_mut())(Job::Download(current_url.borrow().clone(), path));
+            // The modal chooser can dispatch GUI events. Keep the selected URL
+            // tied to the page that opened it.
+            if !path.as_os_str().is_empty() && displayed_id.get() == page {
+                (enqueue.borrow_mut())(Job::Download(url, path));
             }
         });
     }
@@ -1059,8 +1152,13 @@ fn main() {
     let mut styles = TextBuffer::default();
     let navigate = {
         let enqueue = enqueue.clone();
+        let status = status.clone();
         move |input: String| {
-            (enqueue.borrow_mut())(Job::Navigate(input));
+            if input.len() <= 8192 {
+                (enqueue.borrow_mut())(Job::Navigate(input));
+            } else {
+                status.clone().set_label("Address or query exceeds 8 KiB");
+            }
         }
     };
     {
@@ -1289,6 +1387,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_markup_is_rejected_before_building_a_tree() {
+        assert!(parse_bounded_document(&"<p>".repeat(50_001)).is_err());
+        assert!(parse_bounded_document("<p>Normal document</p>").is_ok());
+    }
+
     #[test]
     fn duckduckgo_homepage_normalization() {
         let url = Url::parse("https://www.duckduckgo.com/?q=rust+fltk&kl=us-en").unwrap();

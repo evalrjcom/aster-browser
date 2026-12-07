@@ -24,11 +24,11 @@ fn quickjs_worker_protocol() {
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
-    let result: Result<Option<(String, String)>, String> =
+    let result: Result<Option<(String, Option<String>)>, String> =
         serde_json::from_slice(&output.stdout).unwrap();
     let (title, text) = result.unwrap().unwrap();
     assert_eq!(title, "Changed");
-    assert!(text.contains("New"));
+    assert!(text.unwrap().contains("New"));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
