@@ -21,3 +21,5 @@
 - Shared immutable render data across session history, the page cache, and the visible page. Linux CI records first render and peak memory.
 - Extended Stop and superseded-navigation cancellation through HTML parsing, CSS matching, text rendering, form discovery, and the experimental script worker.
 - Added continuous engine fuzzing and a Windows native form and download smoke test.
+
+- Updated the locked JSON dependency to address newly published RustSec advisories.
