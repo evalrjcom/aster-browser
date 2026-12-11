@@ -17,13 +17,13 @@ concurrency:
 
 jobs:
   windows:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/windows.yml
   linux:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/linux.yml
   audit:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/security.yml
   draft:
     needs: [windows, linux, audit]
@@ -64,7 +64,7 @@ jobs:
         run: |
           existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
           if [[ -z "$existing" ]]; then
-            gh release create "$RELEASE_TAG" release/* --draft --prerelease --generate-notes --target "$GITHUB_SHA" --title "Aster Browser $RELEASE_TAG"
+            gh release create "$RELEASE_TAG" --draft --prerelease --latest=false --generate-notes --target "$GITHUB_SHA" --title "Aster Browser $RELEASE_TAG"
             existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
           fi
           entry=$(gh api "repos/$GITHUB_REPOSITORY/releases/$existing")
@@ -73,6 +73,12 @@ jobs:
             exit 0
           fi
           jq -e --arg sha "$GITHUB_SHA" '.prerelease and .target_commitish == $sha' <<< "$entry" >/dev/null
+          # A failed asset upload can leave an empty draft. Resume it only
+          # after verifying that it targets this exact commit.
+          if [[ $(jq '.assets | length' <<< "$entry") == 0 ]]; then
+            gh release upload "$RELEASE_TAG" release/aster-browser-windows-x64.zip release/aster-browser-linux-x64.tar.gz release/Cargo.lock release/source-commit.txt release/SHA256SUMS.txt
+            entry=$(gh api "repos/$GITHUB_REPOSITORY/releases/$existing")
+          fi
           mkdir verified
           for asset in aster-browser-linux-x64.tar.gz aster-browser-windows-x64.zip Cargo.lock source-commit.txt SHA256SUMS.txt; do
             id=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset and .state == "uploaded" and .size > 0) | .id' <<< "$entry")
