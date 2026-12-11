@@ -5,6 +5,7 @@ on:
   pull_request:
     branches: [main, "feature/**"]
   workflow_dispatch:
+  workflow_call:
 jobs:
   windows:
     runs-on: windows-latest
@@ -21,20 +22,34 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: windows-msvc
-      - name: Formatting diagnostics
+      - name: Check Rust formatting
         run: cargo fmt --all -- --check
-        continue-on-error: true
       - name: Clippy checks
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - name: Build release executable
-        run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Run tests
-        run: cargo test --target x86_64-pc-windows-msvc
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Run tests (including real JS worker)
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Exercise native form navigation and downloads
+        run: python tests/windows_gui_smoke.py target/x86_64-pc-windows-msvc/release/aster-browser.exe
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: aster-browser-windows-x64
           path: target/x86_64-pc-windows-msvc/release/aster-browser.exe
+          if-no-files-found: error
+      - name: Package Windows executable
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/aster-browser.exe,README.md,README-build.md,CHANGELOG.md -DestinationPath aster-browser-windows-x64.zip
+          (Get-FileHash aster-browser-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  aster-browser-windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS-windows.txt
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-browser-windows-package
+          path: |
+            aster-browser-windows-x64.zip
+            SHA256SUMS-windows.txt
           if-no-files-found: error
       - name: Upload dependency lockfile
         uses: actions/upload-artifact@v4

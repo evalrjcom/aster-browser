@@ -1,0 +1,44 @@
+[package]
+name = "aster-browser-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+aster-browser = { path = "..", default-features = false }
+libfuzzer-sys = "0.4"
+mime = "0.3"
+
+[[bin]]
+name = "html_render"
+path = "fuzz_targets/html_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "css"
+path = "fuzz_targets/css.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forms"
+path = "fuzz_targets/forms.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

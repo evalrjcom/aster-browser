@@ -1,4 +1,4 @@
-name: Windows release
+name: Cross-platform prerelease
 on:
   push:
     branches: [main]
@@ -6,99 +6,94 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish the verified draft for the current Cargo version as a prerelease'
+        description: 'Publish the checksum-verified draft for this exact commit'
         type: boolean
         default: false
 permissions:
-  contents: write
+  contents: read
 concurrency:
-  group: windows-release
+  group: aster-prerelease
   cancel-in-progress: false
+
 jobs:
   windows:
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
-    timeout-minutes: 30
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/windows.yml
+  linux:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/linux.yml
+  audit:
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/security.yml
+  draft:
+    needs: [windows, linux, audit]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
         with:
-          targets: x86_64-pc-windows-msvc
-          components: clippy
-      - name: Resolve release version
-        id: plan
-        shell: pwsh
+          name: aster-browser-linux-x64
+          path: linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: aster-browser-windows-package
+          path: windows
+      - name: Verify packages and resolve version
+        run: |
+          (cd linux && sha256sum --check SHA256SUMS-linux.txt)
+          (cd windows && sha256sum --check SHA256SUMS-windows.txt)
+          cargo metadata --locked --no-deps --format-version 1 > metadata.json
+          version=$(jq -er '.packages[] | select(.name == "aster-browser") | .version' metadata.json)
+          tag="v$version"
+          if [[ "${GITHUB_REF_TYPE}" == tag && "${GITHUB_REF_NAME}" != "$tag" ]]; then
+            echo "Tag must match Cargo.toml version ($tag)" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          mkdir release
+          cp linux/aster-browser-linux-x64.tar.gz windows/aster-browser-windows-x64.zip Cargo.lock release/
+          git rev-parse HEAD > release/source-commit.txt
+          (cd release && sha256sum aster-browser-linux-x64.tar.gz aster-browser-windows-x64.zip Cargo.lock source-commit.txt > SHA256SUMS.txt)
+      - name: Create or verify draft prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         run: |
-          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw "Cannot read Cargo metadata" }
-          $package = $metadata.packages | Where-Object { $_.name -eq 'aster-browser' } | Select-Object -First 1
-          if (-not $package) { throw "Aster Browser package not found" }
-          $tag = "v" + $package.version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
-            throw "Tag must match Cargo.toml version: $tag"
-          }
-          $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
-          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect existing releases" }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          if ($existing -contains $tag) {
-            "create=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Release $tag already exists; no replacement will be made."
-          } else {
-            "create=true" >> $env:GITHUB_OUTPUT
-          }
-      - uses: Swatinem/rust-cache@v2
-        if: steps.plan.outputs.create == 'true'
-      - name: Lint
-        if: steps.plan.outputs.create == 'true'
-        run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
-      - name: Test
-        if: steps.plan.outputs.create == 'true'
-        run: cargo test --target x86_64-pc-windows-msvc
-      - name: Compile Windows executable
-        if: steps.plan.outputs.create == 'true'
-        run: cargo build --release --target x86_64-pc-windows-msvc
-      - name: Package and checksum
-        if: steps.plan.outputs.create == 'true'
-        shell: pwsh
-        run: |
-          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/aster-browser.exe,README-build.md -DestinationPath aster-browser-windows-x64.zip
-          (Get-FileHash aster-browser-windows-x64.zip -Algorithm SHA256).Hash.ToLower() + "  aster-browser-windows-x64.zip" | Set-Content -Encoding ascii SHA256SUMS.txt
-      - name: Create draft prerelease
-        if: steps.plan.outputs.create == 'true'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
-        run: |
-          gh release create "$env:RELEASE_TAG" aster-browser-windows-x64.zip SHA256SUMS.txt Cargo.lock --draft --prerelease --generate-notes --target "$env:GITHUB_SHA" --title "Aster Browser $env:RELEASE_TAG"
-          if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
-
-      - name: Publish verified prerelease
-        if: (github.event_name == 'workflow_dispatch' && inputs.publish == true) || (github.event_name == 'push' && steps.plan.outputs.tag == 'v0.2.0' && steps.plan.outputs.create == 'false')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
-        run: |
-          $entries = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | [.tag_name, .id] | @tsv'
-          if ($LASTEXITCODE -ne 0) { throw "Cannot inspect releases" }
-          $entry = $entries | Where-Object { ($_ -split "`t",2)[0] -eq $env:RELEASE_TAG } | Select-Object -First 1
-          if (-not $entry) { throw "Draft release not found" }
-          $releaseId = ($entry -split "`t",2)[1]
-          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/$releaseId" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or -not $release) { throw "Cannot read draft release" }
-          if (-not $release.draft) { Write-Host "Already published"; exit 0 }
-          if (-not $release.prerelease) { throw "Expected experimental prerelease" }
-          foreach ($name in @('aster-browser-windows-x64.zip','SHA256SUMS.txt','Cargo.lock')) {
-            $asset = $release.assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' -and $_.size -gt 0 }
-            if (-not $asset) { throw "Missing verified asset: $name" }
-          }
-          if ($env:RELEASE_TAG -eq 'v0.2.0') {
-            if ($release.id -ne 471360906 -or $release.target_commitish -ne '6b22eb6b6a24a49f4a44c6db450831671d99792e') { throw "Unexpected v0.2.0 release identity" }
-            $zip = $release.assets | Where-Object { $_.name -eq 'aster-browser-windows-x64.zip' }
-            if ($zip.digest -ne 'sha256:c91146658164dab535b68e65a109f2f8b7efb139d820a1951179ef0c7dae45dd') { throw "Unexpected v0.2.0 artifact digest" }
-          }
-          gh api --method PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -F draft=false -F prerelease=true --jq '.html_url'
-          if ($LASTEXITCODE -ne 0) { throw "Publication failed" }
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
+          if [[ -z "$existing" ]]; then
+            gh release create "$RELEASE_TAG" --draft --prerelease --latest=false --generate-notes --target "$GITHUB_SHA" --title "Aster Browser $RELEASE_TAG"
+            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$RELEASE_TAG\") | .id")
+          fi
+          entry=$(gh api "repos/$GITHUB_REPOSITORY/releases/$existing")
+          if [[ $(jq -r .draft <<< "$entry") != true ]]; then
+            echo "$RELEASE_TAG is already public"
+            exit 0
+          fi
+          jq -e --arg sha "$GITHUB_SHA" '.prerelease and .target_commitish == $sha' <<< "$entry" >/dev/null
+          # A failed asset upload can leave an empty draft. Resume it only
+          # after verifying that it targets this exact commit.
+          if [[ $(jq '.assets | length' <<< "$entry") == 0 ]]; then
+            gh release upload "$RELEASE_TAG" release/aster-browser-windows-x64.zip release/aster-browser-linux-x64.tar.gz release/Cargo.lock release/source-commit.txt release/SHA256SUMS.txt
+            entry=$(gh api "repos/$GITHUB_REPOSITORY/releases/$existing")
+          fi
+          mkdir verified
+          for asset in aster-browser-linux-x64.tar.gz aster-browser-windows-x64.zip Cargo.lock source-commit.txt SHA256SUMS.txt; do
+            id=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset and .state == "uploaded" and .size > 0) | .id' <<< "$entry")
+            gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H 'Accept: application/octet-stream' > "verified/$asset"
+            digest=$(jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest' <<< "$entry")
+            actual=$(sha256sum "verified/$asset" | cut -d' ' -f1)
+            [[ "$digest" == "sha256:$actual" ]]
+          done
+          (cd verified && sha256sum --check SHA256SUMS.txt)
+          cmp release/source-commit.txt verified/source-commit.txt
+          cmp Cargo.lock verified/Cargo.lock
+          if [[ "$PUBLISH" == true ]]; then
+            # An existing tag takes precedence over target_commitish in GitHub Releases.
+            refs=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+            target=$(awk '/\^\{\}$/ { peeled=$1 } !/\^\{\}$/ { direct=$1 } END { print peeled ? peeled : direct }' <<< "$refs")
+            [[ -z "$target" || "$target" == "$GITHUB_SHA" ]]
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$existing" -F draft=false -F prerelease=true --jq '.html_url'
+          fi

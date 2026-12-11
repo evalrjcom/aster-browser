@@ -1,14 +1,37 @@
 [package]
 name = "aster-browser"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 
+[features]
+default = ["gui"]
+gui = ["dep:fltk", "dep:rquickjs", "dep:serde_json"]
+
+[[bin]]
+name = "aster-browser"
+path = "src/main.rs"
+required-features = ["gui"]
+
 [dependencies]
-fltk = { version = "1.5", features = ["fltk-bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2", "gzip", "brotli", "deflate", "charset", "multipart", "cookies"] }
+fltk = { version = "1.5", features = ["fltk-bundled"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "http2", "gzip", "brotli", "deflate", "charset", "multipart", "cookies"] }
 url = "2.5"
 scraper = "0.23"
+html5ever = "0.29"
+cssparser = "0.34"
+selectors = "0.26"
+cookie_store = "0.22"
+psl = "2"
+tempfile = "3"
+mime = "0.3"
 
-rquickjs = "=0.11.0"
-serde_json = "1.0"
+rquickjs = { version = "=0.11.0", optional = true }
+serde_json = { version = "1.0", optional = true }
 base64 = "0.22"
+
+encoding_rs = "0.8"
+
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
